@@ -1,0 +1,12 @@
+node_modules/
+
+.env
+.env.local
+.env.*.local
+
+uploads/
+data/admin.json
+
+.DS_Store
+npm-debug.log
+yarn-error.log
