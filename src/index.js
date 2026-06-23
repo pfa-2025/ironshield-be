@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import cors from 'cors'
 import express from 'express'
 import multer from 'multer'
@@ -29,6 +30,21 @@ const uploadsDir = path.join(__dirname, '..', 'uploads')
 const sessionDurationMs = 1000 * 60 * 60 * 12
 let databaseReady = false
 let databaseErrorMessage = ''
+
+const s3Client =
+  config.s3.bucketName && config.s3.region
+    ? new S3Client({
+        region: config.s3.region,
+        ...(config.s3.accessKeyId && config.s3.secretAccessKey
+          ? {
+              credentials: {
+                accessKeyId: config.s3.accessKeyId,
+                secretAccessKey: config.s3.secretAccessKey,
+              },
+            }
+          : {}),
+      })
+    : null
 
 const pool = new Pool(
   config.database.connectionString
@@ -68,23 +84,18 @@ const corsOptions = {
 
 app.use(cors(corsOptions))
 app.use('/uploads', express.static(uploadsDir))
+app.get('/uploads/:filename', (request, response) => {
+  if (!config.s3.bucketName || !config.s3.region) {
+    response.status(404).end()
+    return
+  }
+
+  response.redirect(302, getS3AssetUrl(request.params.filename))
+})
 app.use(express.json({ limit: '1mb' }))
 
-const storage = multer.diskStorage({
-  destination(_request, _file, callback) {
-    callback(null, uploadsDir)
-  },
-  filename(_request, file, callback) {
-    const extension = path.extname(file.originalname || '').toLowerCase()
-    const safeExtension = ['.jpg', '.jpeg', '.png', '.webp'].includes(extension)
-      ? extension
-      : '.jpg'
-    callback(null, `${Date.now()}-${crypto.randomUUID()}${safeExtension}`)
-  },
-})
-
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   limits: {
     fileSize: 5 * 1024 * 1024,
   },
@@ -97,6 +108,49 @@ const upload = multer({
     callback(new Error('Only image uploads are allowed'))
   },
 })
+
+function buildUploadFilename(originalname = '') {
+  const extension = path.extname(originalname).toLowerCase()
+  const safeExtension = ['.jpg', '.jpeg', '.png', '.webp'].includes(extension)
+    ? extension
+    : '.jpg'
+
+  return `${Date.now()}-${crypto.randomUUID()}${safeExtension}`
+}
+
+function getS3PublicBaseUrl() {
+  if (config.s3.publicBaseUrl) {
+    return config.s3.publicBaseUrl
+  }
+
+  return `https://${config.s3.bucketName}.s3.${config.s3.region}.amazonaws.com`
+}
+
+function getS3AssetUrl(filename) {
+  return `${getS3PublicBaseUrl()}/${encodeURIComponent(filename)}`
+}
+
+async function persistUploadedImage(file) {
+  const filename = buildUploadFilename(file.originalname)
+
+  if (s3Client) {
+    await s3Client.send(
+      new PutObjectCommand({
+        Bucket: config.s3.bucketName,
+        Key: filename,
+        Body: file.buffer,
+        ContentType: file.mimetype || 'application/octet-stream',
+      }),
+    )
+
+    return getS3AssetUrl(filename)
+  }
+
+  await fs.mkdir(uploadsDir, { recursive: true })
+  await fs.writeFile(path.join(uploadsDir, filename), file.buffer)
+
+  return `/uploads/${filename}`
+}
 
 function asyncHandler(handler) {
   return (request, response, next) => {
@@ -1126,6 +1180,9 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
 
     emailDeliveryStatus = 'sent'
   } catch (error) {
+    emailDeliveryStatus = 'failed'
+    console.error('Failed to send registration confirmation email:', error)
+
     await runQuery(
       `
         UPDATE event_registrations
@@ -1392,7 +1449,7 @@ app.post(
       return
     }
 
-    const bannerImageUrl = `/uploads/${request.file.filename}`
+    const bannerImageUrl = await persistUploadedImage(request.file)
     const result = await runQuery(
       `
         UPDATE events
@@ -2065,7 +2122,7 @@ app.post(
       return
     }
 
-    const bannerImageUrl = `/uploads/${request.file.filename}`
+    const bannerImageUrl = await persistUploadedImage(request.file)
     const result = await runQuery(
       `
         UPDATE thoughts
@@ -2092,6 +2149,11 @@ app.post(
 app.use((error, _request, response, _next) => {
   if (error.message === 'Origin not allowed by CORS') {
     response.status(403).json({ message: error.message })
+    return
+  }
+
+  if (error.code === 'LIMIT_FILE_SIZE') {
+    response.status(413).json({ message: 'Banner images must be 5 MB or smaller.' })
     return
   }
 

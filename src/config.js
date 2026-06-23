@@ -2,6 +2,11 @@ import dotenv from 'dotenv'
 
 dotenv.config()
 
+function normalizeOrigin(value) {
+  const normalized = String(value || '').trim().replace(/\/+$/, '')
+  return normalized
+}
+
 function textEnv(name, fallback = '') {
   const value = process.env[name]
   return value === undefined || value === '' ? fallback : value
@@ -37,15 +42,27 @@ function listEnv(name, fallback = []) {
 
   return value
     .split(',')
-    .map((entry) => entry.trim())
+    .map((entry) => normalizeOrigin(entry))
     .filter(Boolean)
 }
+
+const publicAppUrl = normalizeOrigin(
+  textEnv('PUBLIC_APP_URL', 'http://localhost:5173'),
+)
+
+const allowedOrigins = Array.from(
+  new Set([
+    ...listEnv('ALLOWED_ORIGINS', []),
+    publicAppUrl,
+    'http://localhost:5173',
+  ]),
+)
 
 export const config = {
   nodeEnv: textEnv('NODE_ENV', 'development'),
   port: numberEnv('PORT', 4000),
-  publicAppUrl: textEnv('PUBLIC_APP_URL', 'http://localhost:5173'),
-  allowedOrigins: listEnv('ALLOWED_ORIGINS', ['http://localhost:5173']),
+  publicAppUrl,
+  allowedOrigins,
   adminUsername: textEnv('ADMIN_USERNAME', 'admin'),
   adminInitialPassword: textEnv('ADMIN_INITIAL_PASSWORD', 'ChangeMe123!'),
   adminTokenSecret: textEnv(
@@ -69,5 +86,12 @@ export const config = {
     pass: textEnv('SMTP_PASS', 'demo-password'),
     from: textEnv('SMTP_FROM', 'IronShield Financial <noreply@example.com>'),
     replyTo: textEnv('SMTP_REPLY_TO', ''),
+  },
+  s3: {
+    accessKeyId: textEnv('AWS_ACCESS_KEY_ID', ''),
+    secretAccessKey: textEnv('AWS_SECRET_ACCESS_KEY', ''),
+    region: textEnv('AWS_REGION', ''),
+    bucketName: textEnv('S3_BUCKET_NAME', ''),
+    publicBaseUrl: normalizeOrigin(textEnv('S3_PUBLIC_BASE_URL', '')),
   },
 }
