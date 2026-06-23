@@ -1593,6 +1593,7 @@ app.get(
         key: user.key,
         fullName: user.fullName,
         email: user.email,
+        emailNormalized: user.key,
         phone: user.phone,
         sourceTypes: Array.from(user.sourceTypes),
         registrationCount: user.registrations.length,
@@ -1617,6 +1618,46 @@ app.get(
           (user) => user.registrationCount > 0 && (user.appointmentCount > 0 || user.calendlyBookingCount > 0),
         ).length,
       },
+    })
+  }),
+)
+
+app.delete(
+  '/api/admin/users/:emailNormalized',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    const emailNormalized = normalizeEmail(request.params.emailNormalized)
+
+    if (!emailNormalized) {
+      response.status(400).json({ message: 'A valid user email is required' })
+      return
+    }
+
+    const [registrationsResult, appointmentsResult, calendlyBookingsResult] = await Promise.all([
+      runQuery(
+        'DELETE FROM event_registrations WHERE email_normalized = $1 RETURNING id',
+        [emailNormalized],
+      ),
+      runQuery(
+        'DELETE FROM appointment_requests WHERE email_normalized = $1 RETURNING id',
+        [emailNormalized],
+      ),
+      runQuery(
+        'DELETE FROM calendly_bookings WHERE email_normalized = $1 RETURNING id',
+        [emailNormalized],
+      ),
+    ])
+
+    const deletedCount =
+      registrationsResult.rowCount + appointmentsResult.rowCount + calendlyBookingsResult.rowCount
+
+    response.json({
+      message:
+        deletedCount > 0
+          ? 'User and associated records deleted successfully.'
+          : 'No matching user records were found.',
+      deletedCount,
     })
   }),
 )
@@ -1727,7 +1768,7 @@ app.post('/api/admin/events', requireAdminAuth, requireDatabaseReady, asyncHandl
           accent_key,
           status
         ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15
+          $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16
         )
         RETURNING *
       `,
