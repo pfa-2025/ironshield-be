@@ -54,6 +54,48 @@ CREATE TABLE IF NOT EXISTS event_registrations (
   UNIQUE (event_id, email_normalized)
 );
 
+CREATE TABLE IF NOT EXISTS appointment_requests (
+  id BIGSERIAL PRIMARY KEY,
+  full_name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  email_normalized TEXT NOT NULL,
+  phone TEXT,
+  preferred_date DATE NOT NULL,
+  preferred_time TEXT NOT NULL,
+  message TEXT,
+  source_url TEXT,
+  status TEXT NOT NULL DEFAULT 'requested' CHECK (status IN ('requested', 'confirmed', 'completed', 'cancelled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS calendly_bookings (
+  id BIGSERIAL PRIMARY KEY,
+  calendly_event_uri TEXT,
+  calendly_invitee_uri TEXT,
+  full_name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  email_normalized TEXT NOT NULL,
+  phone TEXT,
+  event_name TEXT NOT NULL DEFAULT 'Calendly booking',
+  scheduled_start_at TIMESTAMPTZ NOT NULL,
+  scheduled_end_at TIMESTAMPTZ,
+  timezone TEXT,
+  location TEXT,
+  message TEXT,
+  source_url TEXT,
+  status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled', 'rescheduled', 'canceled', 'completed')),
+  raw_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS site_content (
+  content_key TEXT PRIMARY KEY,
+  content_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS email_logs (
   id BIGSERIAL PRIMARY KEY,
   registration_id BIGINT REFERENCES event_registrations(id) ON DELETE CASCADE,

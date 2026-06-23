@@ -11,6 +11,11 @@ import { sendRegistrationConfirmation } from './email.js'
 import { schemaSql } from './schema.js'
 import { seedEvents } from './seedEvents.js'
 import { seedThoughts } from './seedThoughts.js'
+import {
+  cloneDefaultSiteContent,
+  defaultSiteContent,
+  siteContentKey,
+} from './siteContent.js'
 
 const { Pool } = pg
 
@@ -222,6 +227,144 @@ function mapRegistrationRow(row) {
   }
 }
 
+function mapAppointmentRow(row) {
+  return {
+    id: Number(row.id),
+    fullName: row.full_name,
+    email: row.email,
+    phone: row.phone || '',
+    preferredDate: row.preferred_date,
+    preferredTime: row.preferred_time,
+    message: row.message || '',
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function mapCalendlyBookingRow(row) {
+  return {
+    id: Number(row.id),
+    fullName: row.full_name,
+    email: row.email,
+    phone: row.phone || '',
+    eventName: row.event_name || 'Calendly booking',
+    scheduledStartAt: row.scheduled_start_at,
+    scheduledEndAt: row.scheduled_end_at,
+    timezone: row.timezone || '',
+    location: row.location || '',
+    message: row.message || '',
+    status: row.status,
+    calendlyEventUri: row.calendly_event_uri || '',
+    calendlyInviteeUri: row.calendly_invitee_uri || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function readCalendlyQuestionAnswer(questions, keywords) {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return ''
+  }
+
+  for (const item of questions) {
+    const questionText = String(
+      item?.question || item?.label || item?.name || '',
+    ).toLowerCase()
+
+    if (!keywords.some((keyword) => questionText.includes(keyword))) {
+      continue
+    }
+
+    const answer = item?.answer ?? item?.response ?? item?.value ?? item?.answer_text ?? ''
+    const normalizedAnswer = String(answer).trim()
+
+    if (normalizedAnswer) {
+      return normalizedAnswer
+    }
+  }
+
+  return ''
+}
+
+function extractCalendlyWebhookPayload(body) {
+  const payload =
+    body && typeof body === 'object' && !Array.isArray(body) && body.payload && typeof body.payload === 'object'
+      ? body.payload
+      : body
+
+  const rootEvent = String(body?.event || '').toLowerCase()
+  const invitee = payload?.invitee && typeof payload.invitee === 'object' ? payload.invitee : {}
+  const event = payload?.event && typeof payload.event === 'object' ? payload.event : {}
+  const questions = Array.isArray(payload?.questions_and_answers) ? payload.questions_and_answers : []
+
+  const fullName = [
+    String(invitee.name || '').trim(),
+    [invitee.first_name, invitee.last_name].filter(Boolean).join(' ').trim(),
+    String(payload?.name || '').trim(),
+    String(payload?.full_name || '').trim(),
+  ].find((value) => value)
+
+  const email = String(invitee.email || payload?.email || '').trim()
+  const phone = String(
+    invitee.phone_number ||
+      payload?.phone_number ||
+      readCalendlyQuestionAnswer(questions, ['phone', 'mobile', 'telephone', 'contact number']),
+  ).trim()
+  const message = readCalendlyQuestionAnswer(questions, [
+    'message',
+    'notes',
+    'note',
+    'reason',
+    'question',
+    'how can we help',
+    'what would you like to discuss',
+  ])
+
+  const scheduledStartAt = String(
+    payload?.start_time || payload?.scheduled_event?.start_time || event.start_time || '',
+  ).trim()
+  const scheduledEndAt = String(
+    payload?.end_time || payload?.scheduled_event?.end_time || event.end_time || '',
+  ).trim()
+
+  const eventName = [
+    String(event.name || '').trim(),
+    String(payload?.event_type?.name || '').trim(),
+    String(payload?.event_type?.slug || '').trim(),
+    String(payload?.event_type?.title || '').trim(),
+  ].find((value) => value) || 'Calendly booking'
+
+  const eventUri = String(event.uri || payload?.event_uri || payload?.event || '').trim()
+  const inviteeUri = String(invitee.uri || payload?.invitee_uri || '').trim()
+
+  let status = 'scheduled'
+  if (rootEvent.includes('cancel')) {
+    status = 'canceled'
+  } else if (rootEvent.includes('resched')) {
+    status = 'rescheduled'
+  } else if (rootEvent.includes('complete')) {
+    status = 'completed'
+  }
+
+  return {
+    fullName: fullName || email || 'Calendly invitee',
+    email,
+    emailNormalized: normalizeEmail(email),
+    phone,
+    eventName,
+    scheduledStartAt,
+    scheduledEndAt: scheduledEndAt || null,
+    timezone: String(payload?.timezone || payload?.event_timezone || event?.timezone || '').trim(),
+    location: String(payload?.location || event?.location || '').trim(),
+    message,
+    calendlyEventUri: eventUri,
+    calendlyInviteeUri: inviteeUri,
+    status,
+    rawPayload: body,
+  }
+}
+
 function mapThoughtRow(row) {
   return {
     id: Number(row.id),
@@ -236,6 +379,14 @@ function mapThoughtRow(row) {
     sections: Array.isArray(row.sections) ? row.sections : [],
     bannerImageUrl: row.banner_image_url || '',
     createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function mapSiteContentRow(row) {
+  return {
+    contentKey: row.content_key,
+    content: row.content_json || cloneDefaultSiteContent(),
     updatedAt: row.updated_at,
   }
 }
@@ -269,6 +420,55 @@ function validateRegistrationPayload(payload) {
     emailNormalized: normalizeEmail(email),
     phone,
     notes,
+  }
+}
+
+function validateAppointmentPayload(payload) {
+  const fullName = String(payload.fullName || '').trim()
+  const email = String(payload.email || '').trim()
+  const phone = String(payload.phone || '').trim()
+  const message = String(payload.message || '').trim()
+  const preferredDate = String(payload.preferredDate || '').trim()
+  const preferredTime = String(payload.preferredTime || '').trim()
+
+  if (fullName.length < 2) {
+    return { error: 'Full name must be at least 2 characters long' }
+  }
+
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+  if (!emailPattern.test(email)) {
+    return { error: 'Enter a valid email address' }
+  }
+
+  if (phone.length > 40) {
+    return { error: 'Phone number is too long' }
+  }
+
+  if (!preferredDate) {
+    return { error: 'Select a preferred date' }
+  }
+
+  const parsedDate = new Date(preferredDate)
+  if (Number.isNaN(parsedDate.getTime())) {
+    return { error: 'Select a valid preferred date' }
+  }
+
+  if (!preferredTime || preferredTime.length > 80) {
+    return { error: 'Select a valid preferred time' }
+  }
+
+  if (message.length > 1500) {
+    return { error: 'Message must be 1500 characters or less' }
+  }
+
+  return {
+    fullName,
+    email,
+    emailNormalized: normalizeEmail(email),
+    phone,
+    preferredDate: parsedDate.toISOString().slice(0, 10),
+    preferredTime,
+    message,
   }
 }
 
@@ -342,6 +542,60 @@ function validateEventPayload(payload) {
     capacity,
     accentKey,
     status,
+  }
+}
+
+function validateThoughtPayload(payload) {
+  const title = String(payload.title || '').trim()
+  const slug = slugify(payload.slug || title)
+  const category = String(payload.category || '').trim()
+  const description = String(payload.description || '').trim()
+  const publishedAt = String(payload.publishedAt || '').trim()
+  const readTime = String(payload.readTime || '').trim()
+  const author = String(payload.author || '').trim()
+  const intro = String(payload.intro || '').trim()
+  const sections = Array.isArray(payload.sections)
+    ? payload.sections
+    : []
+
+  if (
+    !title ||
+    !slug ||
+    !category ||
+    !description ||
+    !publishedAt ||
+    !readTime ||
+    !author ||
+    !intro
+  ) {
+    return { error: 'Fill in all required thought fields' }
+  }
+
+  if (!sections.length) {
+    return { error: 'Add at least one thought section' }
+  }
+
+  const normalizedSections = sections
+    .map((section) => ({
+      title: String(section?.title || '').trim(),
+      body: String(section?.body || '').trim(),
+    }))
+    .filter((section) => section.title && section.body)
+
+  if (!normalizedSections.length || normalizedSections.length !== sections.length) {
+    return { error: 'Each thought section needs both a title and body' }
+  }
+
+  return {
+    slug,
+    category,
+    title,
+    description,
+    publishedAt,
+    readTime,
+    author,
+    intro,
+    sections: normalizedSections,
   }
 }
 
@@ -575,6 +829,23 @@ async function ensureDatabase() {
       )
     }
   }
+
+  const siteContentCountResult = await runQuery(
+    'SELECT COUNT(*)::int AS count FROM site_content WHERE content_key = $1',
+    [siteContentKey],
+  )
+
+  const siteContentCount = siteContentCountResult.rows[0]?.count || 0
+
+  if (siteContentCount === 0) {
+    await runQuery(
+      `
+        INSERT INTO site_content (content_key, content_json)
+        VALUES ($1, $2::jsonb)
+      `,
+      [siteContentKey, JSON.stringify(defaultSiteContent)],
+    )
+  }
 }
 
 async function bootstrapDatabase() {
@@ -681,6 +952,19 @@ app.get('/api/thoughts/:slug', requireDatabaseReady, asyncHandler(async (request
   response.json({ thought })
 }))
 
+app.get('/api/site-content', requireDatabaseReady, asyncHandler(async (_request, response) => {
+  const result = await runQuery(
+    'SELECT * FROM site_content WHERE content_key = $1',
+    [siteContentKey],
+  )
+
+  const row = result.rows[0]
+
+  response.json({
+    content: row ? mapSiteContentRow(row).content : cloneDefaultSiteContent(),
+  })
+}))
+
 app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async (request, response) => {
   const registrationInput = validateRegistrationPayload(request.body || {})
 
@@ -699,14 +983,9 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
     const eventResult = await client.query(
       `
         SELECT
-          events.*,
-          COUNT(event_registrations.id)::int AS registrations_count
+          events.*
         FROM events
-        LEFT JOIN event_registrations
-          ON event_registrations.event_id = events.id
-          AND event_registrations.status = 'registered'
         WHERE events.slug = $1
-        GROUP BY events.id
         FOR UPDATE OF events
       `,
       [request.params.slug],
@@ -721,6 +1000,20 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
     }
 
     const event = mapEventRow(eventRow)
+
+    const countResult = await client.query(
+      `
+        SELECT COUNT(*)::int AS count
+        FROM event_registrations
+        WHERE event_id = $1 AND status = 'registered'
+      `,
+      [event.id],
+    )
+
+    const currentRegistrations = countResult.rows[0].count
+    event.registrations = currentRegistrations
+    event.spotsRemaining = Math.max(event.capacity - currentRegistrations, 0)
+    event.soldOut = currentRegistrations >= event.capacity || event.status === 'sold_out'
 
     if (event.status === 'inactive') {
       await client.query('ROLLBACK')
@@ -760,16 +1053,7 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
 
     const registration = mapRegistrationRow(registrationResult.rows[0])
 
-    const countResult = await client.query(
-      `
-        SELECT COUNT(*)::int AS count
-        FROM event_registrations
-        WHERE event_id = $1 AND status = 'registered'
-      `,
-      [event.id],
-    )
-
-    const nextCount = countResult.rows[0].count
+    const nextCount = currentRegistrations + 1
 
     if (nextCount >= event.capacity) {
       await client.query(
@@ -882,6 +1166,136 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
     emailDeliveryStatus,
   })
 }))
+
+app.post('/api/appointments', requireDatabaseReady, asyncHandler(async (request, response) => {
+  const appointmentInput = validateAppointmentPayload(request.body || {})
+
+  if (appointmentInput.error) {
+    response.status(400).json({ message: appointmentInput.error })
+    return
+  }
+
+  const result = await runQuery(
+    `
+      INSERT INTO appointment_requests (
+        full_name,
+        email,
+        email_normalized,
+        phone,
+        preferred_date,
+        preferred_time,
+        message,
+        source_url
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING *
+    `,
+    [
+      appointmentInput.fullName,
+      appointmentInput.email,
+      appointmentInput.emailNormalized,
+      appointmentInput.phone || null,
+      appointmentInput.preferredDate,
+      appointmentInput.preferredTime,
+      appointmentInput.message || null,
+      String(request.headers.origin || config.publicAppUrl),
+    ],
+  )
+
+  response.status(201).json({
+    message: 'Appointment request saved successfully.',
+    appointment: mapAppointmentRow(result.rows[0]),
+  })
+}))
+
+app.post('/api/webhooks/calendly', requireDatabaseReady, asyncHandler(async (request, response) => {
+  const calendlyInput = extractCalendlyWebhookPayload(request.body || {})
+
+  if (!calendlyInput.email) {
+    response.status(400).json({ message: 'Calendly webhook is missing an email address' })
+    return
+  }
+
+  if (!calendlyInput.scheduledStartAt) {
+    response.status(400).json({ message: 'Calendly webhook is missing a start time' })
+    return
+  }
+
+  const result = await runQuery(
+    `
+      INSERT INTO calendly_bookings (
+        calendly_event_uri,
+        calendly_invitee_uri,
+        full_name,
+        email,
+        email_normalized,
+        phone,
+        event_name,
+        scheduled_start_at,
+        scheduled_end_at,
+        timezone,
+        location,
+        message,
+        source_url,
+        status,
+        raw_payload
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb)
+      RETURNING *
+    `,
+    [
+      calendlyInput.calendlyEventUri || null,
+      calendlyInput.calendlyInviteeUri || null,
+      calendlyInput.fullName,
+      calendlyInput.email,
+      calendlyInput.emailNormalized,
+      calendlyInput.phone || null,
+      calendlyInput.eventName,
+      calendlyInput.scheduledStartAt,
+      calendlyInput.scheduledEndAt,
+      calendlyInput.timezone || null,
+      calendlyInput.location || null,
+      calendlyInput.message || null,
+      String(request.headers.origin || config.publicAppUrl),
+      calendlyInput.status,
+      JSON.stringify(calendlyInput.rawPayload || {}),
+    ],
+  )
+
+  response.status(201).json({
+    message: 'Calendly booking saved successfully.',
+    booking: mapCalendlyBookingRow(result.rows[0]),
+  })
+}))
+
+app.put(
+  '/api/admin/site-content',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    const content = request.body?.content
+
+    if (!content || typeof content !== 'object' || Array.isArray(content)) {
+      response.status(400).json({ message: 'Provide valid site content data' })
+      return
+    }
+
+    const result = await runQuery(
+      `
+        INSERT INTO site_content (content_key, content_json, updated_at)
+        VALUES ($1, $2::jsonb, NOW())
+        ON CONFLICT (content_key) DO UPDATE
+        SET content_json = EXCLUDED.content_json,
+            updated_at = NOW()
+        RETURNING *
+      `,
+      [siteContentKey, JSON.stringify(content)],
+    )
+
+    response.json({
+      message: 'Website content updated successfully',
+      content: mapSiteContentRow(result.rows[0]).content,
+    })
+  }),
+)
 
 app.post('/api/admin/login', asyncHandler(async (request, response) => {
   const { username = '', password = '' } = request.body || {}
@@ -1044,6 +1458,243 @@ app.get(
         title: eventResult.rows[0].title,
       },
       registrations: registrationsResult.rows.map((row) => mapRegistrationRow(row)),
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/users',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (_request, response) => {
+    const [registrationsResult, appointmentsResult, calendlyBookingsResult] = await Promise.all([
+      runQuery(
+        `
+          SELECT
+            event_registrations.*,
+            events.title AS event_title,
+            events.slug AS event_slug
+          FROM event_registrations
+          LEFT JOIN events ON events.id = event_registrations.event_id
+          ORDER BY event_registrations.created_at DESC
+        `,
+      ),
+      runQuery(
+        `
+          SELECT *
+          FROM appointment_requests
+          ORDER BY created_at DESC
+        `,
+      ),
+      runQuery(
+        `
+          SELECT *
+          FROM calendly_bookings
+          ORDER BY created_at DESC
+        `,
+      ),
+    ])
+
+    const usersByKey = new Map()
+
+    const ensureUser = ({
+      key,
+      fullName,
+      email,
+      phone,
+      sourceType,
+      createdAt,
+    }) => {
+      if (!usersByKey.has(key)) {
+        usersByKey.set(key, {
+          key,
+          fullName,
+          email,
+          phone: phone || '',
+          sourceTypes: new Set([sourceType]),
+          registrations: [],
+          appointments: [],
+          calendlyBookings: [],
+          firstSeenAt: createdAt,
+          lastActivityAt: createdAt,
+        })
+      }
+
+      const user = usersByKey.get(key)
+      user.sourceTypes.add(sourceType)
+
+      if (fullName && (!user.fullName || new Date(createdAt) >= new Date(user.lastActivityAt))) {
+        user.fullName = fullName
+      }
+
+      if (phone && (!user.phone || new Date(createdAt) >= new Date(user.lastActivityAt))) {
+        user.phone = phone
+      }
+
+      if (new Date(createdAt) < new Date(user.firstSeenAt)) {
+        user.firstSeenAt = createdAt
+      }
+
+      if (new Date(createdAt) > new Date(user.lastActivityAt)) {
+        user.lastActivityAt = createdAt
+      }
+
+      return user
+    }
+
+    for (const row of registrationsResult.rows) {
+      const key = row.email_normalized || `${row.email}-${row.id}`
+      const user = ensureUser({
+        key,
+        fullName: row.full_name,
+        email: row.email,
+        phone: row.phone || '',
+        sourceType: 'event_registration',
+        createdAt: row.created_at,
+      })
+
+      user.registrations.push({
+        ...mapRegistrationRow(row),
+        eventTitle: row.event_title || '',
+        eventSlug: row.event_slug || '',
+      })
+    }
+
+    for (const row of appointmentsResult.rows) {
+      const key = row.email_normalized || `${row.email}-${row.id}`
+      const user = ensureUser({
+        key,
+        fullName: row.full_name,
+        email: row.email,
+        phone: row.phone || '',
+        sourceType: 'appointment_request',
+        createdAt: row.created_at,
+      })
+
+      user.appointments.push(mapAppointmentRow(row))
+    }
+
+    for (const row of calendlyBookingsResult.rows) {
+      const key = row.email_normalized || `${row.email}-${row.id}`
+      const user = ensureUser({
+        key,
+        fullName: row.full_name,
+        email: row.email,
+        phone: row.phone || '',
+        sourceType: 'calendly_booking',
+        createdAt: row.created_at,
+      })
+
+      user.calendlyBookings.push(mapCalendlyBookingRow(row))
+    }
+
+    const users = Array.from(usersByKey.values())
+      .map((user) => ({
+        key: user.key,
+        fullName: user.fullName,
+        email: user.email,
+        phone: user.phone,
+        sourceTypes: Array.from(user.sourceTypes),
+        registrationCount: user.registrations.length,
+        appointmentCount: user.appointments.length,
+        calendlyBookingCount: user.calendlyBookings.length,
+        firstSeenAt: user.firstSeenAt,
+        lastActivityAt: user.lastActivityAt,
+        registrations: user.registrations,
+        appointments: user.appointments,
+        calendlyBookings: user.calendlyBookings,
+      }))
+      .sort((left, right) => new Date(right.lastActivityAt) - new Date(left.lastActivityAt))
+
+    response.json({
+      users,
+      summary: {
+        totalUsers: users.length,
+        registrationUsers: users.filter((user) => user.registrationCount > 0).length,
+        appointmentUsers: users.filter((user) => user.appointmentCount > 0).length,
+        calendlyBookingUsers: users.filter((user) => user.calendlyBookingCount > 0).length,
+        hybridUsers: users.filter(
+          (user) => user.registrationCount > 0 && (user.appointmentCount > 0 || user.calendlyBookingCount > 0),
+        ).length,
+      },
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/dashboard',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (_request, response) => {
+    const [
+      appointmentRequestsResult,
+      calendlyBookingsResult,
+      appointmentsThisWeekResult,
+      upcomingEventsResult,
+      thoughtsResult,
+      usersSummaryResult,
+    ] = await Promise.all([
+      runQuery('SELECT COUNT(*)::int AS count FROM appointment_requests'),
+      runQuery('SELECT COUNT(*)::int AS count FROM calendly_bookings'),
+      runQuery(
+        `
+          SELECT COUNT(*)::int AS count
+          FROM (
+            SELECT created_at FROM appointment_requests WHERE created_at >= NOW() - INTERVAL '7 days'
+            UNION ALL
+            SELECT created_at FROM calendly_bookings WHERE created_at >= NOW() - INTERVAL '7 days'
+          ) AS recent_appointments
+        `,
+      ),
+      runQuery(
+        `
+          SELECT COUNT(*)::int AS count, MIN(starts_at) AS next_starts_at
+          FROM events
+          WHERE status = 'active'
+            AND starts_at >= NOW()
+        `,
+      ),
+      runQuery(
+        `
+          SELECT COUNT(*)::int AS count, MAX(created_at) AS last_created_at
+          FROM thoughts
+        `,
+      ),
+      runQuery(
+        `
+          WITH user_activity AS (
+            SELECT email_normalized, created_at FROM event_registrations
+            UNION ALL
+            SELECT email_normalized, created_at FROM appointment_requests
+            UNION ALL
+            SELECT email_normalized, created_at FROM calendly_bookings
+          ),
+          first_seen AS (
+            SELECT email_normalized, MIN(created_at) AS first_seen_at
+            FROM user_activity
+            GROUP BY email_normalized
+          )
+          SELECT
+            COUNT(*)::int AS total_users,
+            COUNT(*) FILTER (WHERE first_seen_at >= NOW() - INTERVAL '7 days')::int AS new_users_this_week
+          FROM first_seen
+        `,
+      ),
+    ])
+
+    response.json({
+      summary: {
+        totalAppointments:
+          Number(appointmentRequestsResult.rows[0]?.count || 0) +
+          Number(calendlyBookingsResult.rows[0]?.count || 0),
+        appointmentsThisWeek: Number(appointmentsThisWeekResult.rows[0]?.count || 0),
+        upcomingEvents: Number(upcomingEventsResult.rows[0]?.count || 0),
+        nextEventStartsAt: upcomingEventsResult.rows[0]?.next_starts_at || null,
+        blogArticles: Number(thoughtsResult.rows[0]?.count || 0),
+        lastArticleCreatedAt: thoughtsResult.rows[0]?.last_created_at || null,
+        activeUsers: Number(usersSummaryResult.rows[0]?.total_users || 0),
+        newUsersThisWeek: Number(usersSummaryResult.rows[0]?.new_users_this_week || 0),
+      },
     })
   }),
 )
@@ -1230,6 +1881,136 @@ app.get('/api/admin/thoughts', requireAdminAuth, requireDatabaseReady, asyncHand
     thoughts: result.rows.map((row) => mapThoughtRow(row)),
   })
 }))
+
+app.post('/api/admin/thoughts', requireAdminAuth, requireDatabaseReady, asyncHandler(async (request, response) => {
+  const payload = validateThoughtPayload(request.body || {})
+
+  if (payload.error) {
+    response.status(400).json({ message: payload.error })
+    return
+  }
+
+  try {
+    const result = await runQuery(
+      `
+        INSERT INTO thoughts (
+          slug,
+          category,
+          title,
+          description,
+          published_at,
+          read_time,
+          author,
+          intro,
+          sections
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb
+        )
+        RETURNING *
+      `,
+      [
+        payload.slug,
+        payload.category,
+        payload.title,
+        payload.description,
+        payload.publishedAt,
+        payload.readTime,
+        payload.author,
+        payload.intro,
+        JSON.stringify(payload.sections),
+      ],
+    )
+
+    response.status(201).json({
+      message: 'Thought created successfully',
+      thought: mapThoughtRow(result.rows[0]),
+    })
+  } catch (error) {
+    if (error.code === '23505') {
+      response.status(409).json({ message: 'A thought with this slug already exists' })
+      return
+    }
+
+    throw error
+  }
+}))
+
+app.put('/api/admin/thoughts/:id', requireAdminAuth, requireDatabaseReady, asyncHandler(async (request, response) => {
+  const payload = validateThoughtPayload(request.body || {})
+
+  if (payload.error) {
+    response.status(400).json({ message: payload.error })
+    return
+  }
+
+  try {
+    const result = await runQuery(
+      `
+        UPDATE thoughts
+        SET
+          slug = $1,
+          category = $2,
+          title = $3,
+          description = $4,
+          published_at = $5,
+          read_time = $6,
+          author = $7,
+          intro = $8,
+          sections = $9::jsonb,
+          updated_at = NOW()
+        WHERE id = $10
+        RETURNING *
+      `,
+      [
+        payload.slug,
+        payload.category,
+        payload.title,
+        payload.description,
+        payload.publishedAt,
+        payload.readTime,
+        payload.author,
+        payload.intro,
+        JSON.stringify(payload.sections),
+        request.params.id,
+      ],
+    )
+
+    if (!result.rows[0]) {
+      response.status(404).json({ message: 'Thought not found' })
+      return
+    }
+
+    response.json({
+      message: 'Thought updated successfully',
+      thought: mapThoughtRow(result.rows[0]),
+    })
+  } catch (error) {
+    if (error.code === '23505') {
+      response.status(409).json({ message: 'A thought with this slug already exists' })
+      return
+    }
+
+    throw error
+  }
+}))
+
+app.delete(
+  '/api/admin/thoughts/:id',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    const result = await runQuery('DELETE FROM thoughts WHERE id = $1 RETURNING id', [
+      request.params.id,
+    ])
+
+    if (!result.rows[0]) {
+      response.status(404).json({ message: 'Thought not found' })
+      return
+    }
+
+    response.json({ message: 'Thought deleted successfully' })
+  }),
+)
 
 app.post(
   '/api/admin/thoughts/:id/banner',
