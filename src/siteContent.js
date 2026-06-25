@@ -1,3 +1,56 @@
+const defaultGalleryItems = [
+  {
+    id: 'strategy-room',
+    type: 'image',
+    title: 'Bespoke Strategy Planning',
+    subtitle: 'Client Meeting',
+    description:
+      'Focused planning sessions designed around long-term protection, retirement clarity, and tax-aware decision making.',
+    url: '/gallery-strategy-room.svg',
+    thumbnailUrl: '',
+  },
+  {
+    id: 'education-session',
+    type: 'image',
+    title: 'Educational Workshop',
+    subtitle: 'Community Event',
+    description:
+      'Interactive seminars that break down defensive financial planning into practical next steps for families.',
+    url: '/gallery-workshop.svg',
+    thumbnailUrl: '',
+  },
+  {
+    id: 'portfolio-review',
+    type: 'image',
+    title: 'Portfolio Organization',
+    subtitle: 'Review Session',
+    description:
+      'Organized reviews that align accounts, income plans, and protection layers into one coordinated strategy.',
+    url: '/gallery-portfolio-review.svg',
+    thumbnailUrl: '',
+  },
+  {
+    id: 'retirement-readiness',
+    type: 'image',
+    title: 'Retirement Readiness Review',
+    subtitle: 'Planning Consultation',
+    description:
+      'Scenario planning built to stress-test retirement income before markets or healthcare costs do it for you.',
+    url: '/gallery-retirement-review.svg',
+    thumbnailUrl: '',
+  },
+  {
+    id: 'family-legacy',
+    type: 'image',
+    title: 'Family Legacy Mapping',
+    subtitle: 'Estate Planning',
+    description:
+      'Thoughtful sessions that connect wills, trusts, beneficiary strategy, and legacy goals into one picture.',
+    url: '/gallery-legacy-mapping.svg',
+    thumbnailUrl: '',
+  },
+]
+
 export const siteContentKey = 'homepage'
 
 export const defaultSiteContent = {
@@ -118,6 +171,13 @@ export const defaultSiteContent = {
         ],
       },
     ],
+  },
+  gallery: {
+    eyebrow: 'Gallery',
+    title: 'Our Success Stories',
+    subtitle:
+      'Explore moments from our events, client meetings, seminars and educational sessions.',
+    items: defaultGalleryItems,
   },
   footer: {
     description:

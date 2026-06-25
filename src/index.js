@@ -94,26 +94,57 @@ app.get('/uploads/:filename', (request, response) => {
 })
 app.use(express.json({ limit: '1mb' }))
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: {
-    fileSize: 5 * 1024 * 1024,
-  },
-  fileFilter(_request, file, callback) {
-    if (file.mimetype.startsWith('image/')) {
-      callback(null, true)
-      return
-    }
+function createUploadMiddleware({ maxFileSize, allowVideo = false }) {
+  return multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: maxFileSize,
+    },
+    fileFilter(_request, file, callback) {
+      const isImage = file.mimetype.startsWith('image/')
+      const isVideo = allowVideo && file.mimetype.startsWith('video/')
 
-    callback(new Error('Only image uploads are allowed'))
-  },
+      if (isImage || isVideo) {
+        callback(null, true)
+        return
+      }
+
+      callback(
+        new Error(
+          allowVideo
+            ? 'Only image or video uploads are allowed'
+            : 'Only image uploads are allowed',
+        ),
+      )
+    },
+  })
+}
+
+const imageUpload = createUploadMiddleware({
+  maxFileSize: 5 * 1024 * 1024,
 })
 
-function buildUploadFilename(originalname = '') {
+const mediaUpload = createUploadMiddleware({
+  maxFileSize: 50 * 1024 * 1024,
+  allowVideo: true,
+})
+
+function buildUploadFilename(originalname = '', mimetype = '') {
   const extension = path.extname(originalname).toLowerCase()
-  const safeExtension = ['.jpg', '.jpeg', '.png', '.webp'].includes(extension)
+  const safeExtension = [
+    '.jpg',
+    '.jpeg',
+    '.png',
+    '.webp',
+    '.mp4',
+    '.mov',
+    '.webm',
+    '.m4v',
+  ].includes(extension)
     ? extension
-    : '.jpg'
+    : mimetype.startsWith('video/')
+      ? '.mp4'
+      : '.jpg'
 
   return `${Date.now()}-${crypto.randomUUID()}${safeExtension}`
 }
@@ -130,8 +161,8 @@ function getS3AssetUrl(filename) {
   return `${getS3PublicBaseUrl()}/${encodeURIComponent(filename)}`
 }
 
-async function persistUploadedImage(file) {
-  const filename = buildUploadFilename(file.originalname)
+async function persistUploadedFile(file) {
+  const filename = buildUploadFilename(file.originalname, file.mimetype || '')
 
   if (s3Client) {
     await s3Client.send(
@@ -150,6 +181,10 @@ async function persistUploadedImage(file) {
   await fs.writeFile(path.join(uploadsDir, filename), file.buffer)
 
   return `/uploads/${filename}`
+}
+
+async function persistUploadedImage(file) {
+  return persistUploadedFile(file)
 }
 
 function asyncHandler(handler) {
@@ -773,7 +808,20 @@ async function runQuery(text, params = []) {
 
 function uploadSingleImage(request, response) {
   return new Promise((resolve, reject) => {
-    upload.single('banner')(request, response, (error) => {
+    imageUpload.single('banner')(request, response, (error) => {
+      if (error) {
+        reject(error)
+        return
+      }
+
+      resolve()
+    })
+  })
+}
+
+function uploadSingleMedia(request, response) {
+  return new Promise((resolve, reject) => {
+    mediaUpload.single('media')(request, response, (error) => {
       if (error) {
         reject(error)
         return
@@ -1350,6 +1398,30 @@ app.put(
     response.json({
       message: 'Website content updated successfully',
       content: mapSiteContentRow(result.rows[0]).content,
+    })
+  }),
+)
+
+app.post(
+  '/api/admin/gallery/media',
+  requireAdminAuth,
+  asyncHandler(async (request, response) => {
+    await uploadSingleMedia(request, response)
+
+    if (!request.file) {
+      response.status(400).json({ message: 'Select an image or video file to upload' })
+      return
+    }
+
+    const url = await persistUploadedFile(request.file)
+    const mediaType = request.file.mimetype.startsWith('video/') ? 'video' : 'image'
+
+    response.status(201).json({
+      message: 'Gallery media uploaded successfully',
+      media: {
+        url,
+        mediaType,
+      },
     })
   }),
 )
@@ -2153,7 +2225,12 @@ app.use((error, _request, response, _next) => {
   }
 
   if (error.code === 'LIMIT_FILE_SIZE') {
-    response.status(413).json({ message: 'Banner images must be 5 MB or smaller.' })
+    response.status(413).json({
+      message:
+        error.field === 'media'
+          ? 'Gallery media files must be 50 MB or smaller.'
+          : 'Banner images must be 5 MB or smaller.',
+    })
     return
   }
 
