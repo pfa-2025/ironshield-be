@@ -179,16 +179,31 @@ export const defaultSiteContent = {
       'Explore moments from our events, client meetings, seminars and educational sessions.',
     items: defaultGalleryItems,
   },
+  contactPage: {
+    eyebrow: 'Contact Us',
+    title: 'Start the Conversation That Protects What Matters Most.',
+    description:
+      'Reach out to IronShield Financial for guidance, questions, or your next planning conversation. We are here to help you move with clarity and confidence.',
+    detailsTitle: 'Reach IronShield Directly',
+    detailsDescription:
+      'Connect with Deepak or Shalu directly, visit the Somerset office, or use the downloadable virtual cards below.',
+    cardsTitle: 'Download Virtual Contact Cards',
+    cardsDescription:
+      'Save a branded contact card with QR access to ironshieldfinancial.com for quick sharing and follow-up.',
+    websiteUrl: 'https://ironshieldfinancial.com',
+  },
   footer: {
     description:
       'Protecting families through defensive financial planning - because life happens, and you need to be prepared.',
     deepak: {
       name: 'Deepak Khanna',
+      title: 'Partner & Defensive Financial Advisor',
       email: 'deepakkhanna@ironshieldfinancial.com',
       phone: '(609) 977-7905',
     },
     shalu: {
       name: 'Shalu Khanna',
+      title: 'Partner & Defensive Financial Advisor',
       email: 'shalukhanna@ironshieldfinancial.com',
       phone: '(732) 921-7000',
     },

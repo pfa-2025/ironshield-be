@@ -8,7 +8,9 @@ import express from 'express'
 import multer from 'multer'
 import pg from 'pg'
 import { config } from './config.js'
-import { sendRegistrationConfirmation } from './email.js'
+import {
+  sendRegistrationConfirmation,
+} from './email.js'
 import { schemaSql } from './schema.js'
 import { seedEvents } from './seedEvents.js'
 import { seedThoughts } from './seedThoughts.js'
@@ -27,6 +29,7 @@ const app = express()
 const dataDir = path.join(__dirname, '..', 'data')
 const adminFilePath = path.join(dataDir, 'admin.json')
 const uploadsDir = path.join(__dirname, '..', 'uploads')
+const privateDocumentsDir = path.join(__dirname, '..', 'private-documents')
 const sessionDurationMs = 1000 * 60 * 60 * 12
 let databaseReady = false
 let databaseErrorMessage = ''
@@ -129,6 +132,13 @@ const mediaUpload = createUploadMiddleware({
   allowVideo: true,
 })
 
+const documentUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 100 * 1024 * 1024,
+  },
+})
+
 function buildUploadFilename(originalname = '', mimetype = '') {
   const extension = path.extname(originalname).toLowerCase()
   const safeExtension = [
@@ -147,6 +157,15 @@ function buildUploadFilename(originalname = '', mimetype = '') {
       : '.jpg'
 
   return `${Date.now()}-${crypto.randomUUID()}${safeExtension}`
+}
+
+function buildPrivateDocumentFilename(originalname = '') {
+  const rawExtension = path.extname(originalname || '').toLowerCase()
+  const safeExtension = /^[.a-z0-9_-]{0,20}$/i.test(rawExtension)
+    ? rawExtension
+    : '.bin'
+
+  return `${Date.now()}-${crypto.randomUUID()}${safeExtension || '.bin'}`
 }
 
 function getS3PublicBaseUrl() {
@@ -187,6 +206,15 @@ async function persistUploadedImage(file) {
   return persistUploadedFile(file)
 }
 
+async function persistPrivateDocument(file) {
+  const storedFilename = buildPrivateDocumentFilename(file.originalname || '')
+
+  await fs.mkdir(privateDocumentsDir, { recursive: true })
+  await fs.writeFile(path.join(privateDocumentsDir, storedFilename), file.buffer)
+
+  return storedFilename
+}
+
 function asyncHandler(handler) {
   return (request, response, next) => {
     Promise.resolve(handler(request, response, next)).catch(next)
@@ -224,6 +252,14 @@ function slugify(value) {
 
 function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase()
+}
+
+function normalizeFolderName(value) {
+  const normalized = String(value || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+
+  return normalized || 'General'
 }
 
 function formatDate(date) {
@@ -348,6 +384,19 @@ function mapCalendlyBookingRow(row) {
     calendlyInviteeUri: row.calendly_invitee_uri || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  }
+}
+
+function mapAdminDocumentRow(row) {
+  return {
+    id: Number(row.id),
+    folderName: row.folder_name || 'General',
+    storedFilename: row.stored_filename,
+    originalFilename: row.original_filename,
+    mimeType: row.mime_type,
+    sizeBytes: Number(row.size_bytes || 0),
+    uploadedBy: row.uploaded_by,
+    createdAt: row.created_at,
   }
 }
 
@@ -562,6 +611,7 @@ function validateAppointmentPayload(payload) {
 }
 
 function validateEventPayload(payload) {
+  const defaultEventCapacity = 999999
   const title = String(payload.title || '').trim()
   const slug = slugify(payload.slug || title)
   const type = String(payload.type || '').trim()
@@ -573,7 +623,13 @@ function validateEventPayload(payload) {
   const meetingUrl = String(payload.meetingUrl || '').trim()
   const accentKey = String(payload.accentKey || '').trim()
   const status = String(payload.status || '').trim()
-  const capacity = Number(payload.capacity)
+  const hasExplicitCapacity =
+    payload.capacity !== undefined &&
+    payload.capacity !== null &&
+    `${payload.capacity}`.trim() !== ''
+  const capacity = hasExplicitCapacity
+    ? Number(payload.capacity)
+    : defaultEventCapacity
   const startsAt = new Date(payload.startsAt)
   const endsAt = new Date(payload.endsAt)
   const learnings = Array.isArray(payload.learnings)
@@ -599,7 +655,7 @@ function validateEventPayload(payload) {
     return { error: 'Select a valid event status' }
   }
 
-  if (!Number.isInteger(capacity) || capacity < 1) {
+  if (hasExplicitCapacity && (!Number.isInteger(capacity) || capacity < 1)) {
     return { error: 'Capacity must be a whole number greater than 0' }
   }
 
@@ -832,6 +888,19 @@ function uploadSingleMedia(request, response) {
   })
 }
 
+function uploadSingleDocument(request, response) {
+  return new Promise((resolve, reject) => {
+    documentUpload.single('document')(request, response, (error) => {
+      if (error) {
+        reject(error)
+        return
+      }
+
+      resolve()
+    })
+  })
+}
+
 function requireDatabaseReady(_request, response, next) {
   if (databaseReady) {
     next()
@@ -1009,7 +1078,7 @@ app.get('/api/health', asyncHandler(async (_request, response) => {
 app.get('/api/events', requireDatabaseReady, asyncHandler(async (_request, response) => {
   const result = await runQuery(
     getEventListSql(
-      "WHERE events.status IN ('active', 'sold_out') AND events.starts_at >= NOW() - INTERVAL '1 day'",
+      "WHERE events.status IN ('active', 'sold_out')",
     ),
   )
 
@@ -1034,7 +1103,7 @@ app.get('/api/thoughts', requireDatabaseReady, asyncHandler(async (_request, res
     `
       SELECT *
       FROM thoughts
-      ORDER BY created_at DESC
+      ORDER BY TO_DATE(published_at, 'FMMonth DD, YYYY') DESC, created_at DESC
     `,
   )
 
@@ -1422,6 +1491,146 @@ app.post(
         url,
         mediaType,
       },
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/storage/documents',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (_request, response) => {
+    const result = await runQuery(
+      `
+        SELECT *
+        FROM admin_documents
+        ORDER BY folder_name ASC, created_at DESC, id DESC
+      `,
+    )
+
+    const documents = result.rows.map((row) => mapAdminDocumentRow(row))
+    const folders = Array.from(
+      new Set(documents.map((document) => document.folderName || 'General')),
+    )
+
+    response.json({
+      documents,
+      folders,
+    })
+  }),
+)
+
+app.post(
+  '/api/admin/storage/documents',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    await uploadSingleDocument(request, response)
+
+    if (!request.file) {
+      response.status(400).json({ message: 'Select a document to upload' })
+      return
+    }
+
+    if (!request.file.size) {
+      response.status(400).json({ message: 'Uploaded document is empty' })
+      return
+    }
+
+    const folderName = normalizeFolderName(request.body?.folderName)
+
+    if (folderName.length > 80) {
+      response.status(400).json({ message: 'Folder name must be 80 characters or less' })
+      return
+    }
+
+    const storedFilename = await persistPrivateDocument(request.file)
+    const result = await runQuery(
+      `
+        INSERT INTO admin_documents (
+          folder_name,
+          stored_filename,
+          original_filename,
+          mime_type,
+          size_bytes,
+          uploaded_by
+        ) VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING *
+      `,
+      [
+        folderName,
+        storedFilename,
+        request.file.originalname || 'document',
+        request.file.mimetype || 'application/octet-stream',
+        request.file.size || 0,
+        request.admin?.username || 'admin',
+      ],
+    )
+
+    response.status(201).json({
+      message: 'Document uploaded to private storage successfully',
+      document: mapAdminDocumentRow(result.rows[0]),
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/storage/documents/:id/download',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    const result = await runQuery(
+      'SELECT * FROM admin_documents WHERE id = $1',
+      [request.params.id],
+    )
+
+    const document = result.rows[0]
+
+    if (!document) {
+      response.status(404).json({ message: 'Document not found' })
+      return
+    }
+
+    const filePath = path.join(privateDocumentsDir, document.stored_filename)
+
+    try {
+      await fs.access(filePath)
+    } catch {
+      response.status(404).json({ message: 'Stored file could not be found' })
+      return
+    }
+
+    response.setHeader('Content-Type', document.mime_type || 'application/octet-stream')
+    response.setHeader(
+      'Content-Disposition',
+      `attachment; filename*=UTF-8''${encodeURIComponent(document.original_filename)}`,
+    )
+    response.sendFile(filePath)
+  }),
+)
+
+app.delete(
+  '/api/admin/storage/documents/:id',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    const result = await runQuery(
+      'DELETE FROM admin_documents WHERE id = $1 RETURNING *',
+      [request.params.id],
+    )
+
+    const document = result.rows[0]
+
+    if (!document) {
+      response.status(404).json({ message: 'Document not found' })
+      return
+    }
+
+    const filePath = path.join(privateDocumentsDir, document.stored_filename)
+    await fs.rm(filePath, { force: true })
+
+    response.json({
+      message: 'Document removed from private storage successfully',
     })
   }),
 )
@@ -2229,6 +2438,8 @@ app.use((error, _request, response, _next) => {
       message:
         error.field === 'media'
           ? 'Gallery media files must be 50 MB or smaller.'
+          : error.field === 'document'
+            ? 'Private storage documents must be 100 MB or smaller.'
           : 'Banner images must be 5 MB or smaller.',
     })
     return
@@ -2241,6 +2452,7 @@ app.use((error, _request, response, _next) => {
 export async function startServer() {
   await ensureAdminFile()
   await fs.mkdir(uploadsDir, { recursive: true })
+  await fs.mkdir(privateDocumentsDir, { recursive: true })
   await bootstrapDatabase()
 
   app.listen(config.port, () => {

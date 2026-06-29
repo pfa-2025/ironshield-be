@@ -108,6 +108,18 @@ CREATE TABLE IF NOT EXISTS email_logs (
   sent_at TIMESTAMPTZ
 );
 
+CREATE TABLE IF NOT EXISTS admin_documents (
+  id BIGSERIAL PRIMARY KEY,
+  folder_name TEXT NOT NULL DEFAULT 'General',
+  stored_filename TEXT NOT NULL UNIQUE,
+  original_filename TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
+  uploaded_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 ALTER TABLE events ADD COLUMN IF NOT EXISTS banner_image_url TEXT;
 ALTER TABLE thoughts ADD COLUMN IF NOT EXISTS banner_image_url TEXT;
+ALTER TABLE admin_documents ADD COLUMN IF NOT EXISTS folder_name TEXT NOT NULL DEFAULT 'General';
 `
