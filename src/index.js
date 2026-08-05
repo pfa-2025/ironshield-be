@@ -250,6 +250,8 @@ function slugify(value) {
     .replace(/^-+|-+$/g, '')
 }
 
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
 function normalizeEmail(email) {
   return String(email || '').trim().toLowerCase()
 }
@@ -364,6 +366,43 @@ function mapAppointmentRow(row) {
     status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  }
+}
+
+function mapFeedbackRow(row) {
+  return {
+    id: Number(row.id),
+    fullName: row.full_name,
+    email: row.email,
+    phone: row.phone || '',
+    message: row.message,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function mapTestimonialRow(row) {
+  return {
+    id: Number(row.id),
+    fullName: row.full_name,
+    email: row.email,
+    roleLabel: row.role_label || '',
+    quote: row.quote,
+    status: row.status,
+    approvedAt: row.approved_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+function mapPublicTestimonialRow(row) {
+  return {
+    id: Number(row.id),
+    fullName: row.full_name,
+    roleLabel: row.role_label || '',
+    quote: row.quote,
+    approvedAt: row.approved_at,
   }
 }
 
@@ -539,8 +578,7 @@ function validateRegistrationPayload(payload) {
     return { error: 'Full name must be at least 2 characters long' }
   }
 
-  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-  if (!emailPattern.test(email)) {
+  if (!EMAIL_PATTERN.test(email)) {
     return { error: 'Enter a valid email address' }
   }
 
@@ -573,8 +611,7 @@ function validateAppointmentPayload(payload) {
     return { error: 'Full name must be at least 2 characters long' }
   }
 
-  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
-  if (!emailPattern.test(email)) {
+  if (!EMAIL_PATTERN.test(email)) {
     return { error: 'Enter a valid email address' }
   }
 
@@ -607,6 +644,76 @@ function validateAppointmentPayload(payload) {
     preferredDate: parsedDate.toISOString().slice(0, 10),
     preferredTime,
     message,
+  }
+}
+
+function validateFeedbackPayload(payload) {
+  const fullName = String(payload.fullName || '').trim()
+  const email = String(payload.email || '').trim()
+  const phone = String(payload.phone || '').trim()
+  const message = String(payload.message || '').trim()
+
+  if (fullName.length < 2) {
+    return { error: 'Full name must be at least 2 characters long' }
+  }
+
+  if (!EMAIL_PATTERN.test(email)) {
+    return { error: 'Enter a valid email address' }
+  }
+
+  if (phone.length > 40) {
+    return { error: 'Phone number is too long' }
+  }
+
+  if (message.length < 10) {
+    return { error: 'Feedback must be at least 10 characters long' }
+  }
+
+  if (message.length > 2000) {
+    return { error: 'Feedback must be 2000 characters or less' }
+  }
+
+  return {
+    fullName,
+    email,
+    emailNormalized: normalizeEmail(email),
+    phone,
+    message,
+  }
+}
+
+function validateTestimonialPayload(payload) {
+  const fullName = String(payload.fullName || '').trim()
+  const email = String(payload.email || '').trim()
+  const roleLabel = String(payload.roleLabel || '').trim()
+  const quote = String(payload.quote || '').trim()
+
+  if (fullName.length < 2) {
+    return { error: 'Full name must be at least 2 characters long' }
+  }
+
+  if (!EMAIL_PATTERN.test(email)) {
+    return { error: 'Enter a valid email address' }
+  }
+
+  if (roleLabel.length > 120) {
+    return { error: 'Role or location must be 120 characters or less' }
+  }
+
+  if (quote.length < 20) {
+    return { error: 'Testimonial must be at least 20 characters long' }
+  }
+
+  if (quote.length > 1200) {
+    return { error: 'Testimonial must be 1200 characters or less' }
+  }
+
+  return {
+    fullName,
+    email,
+    emailNormalized: normalizeEmail(email),
+    roleLabel,
+    quote,
   }
 }
 
@@ -1136,6 +1243,93 @@ app.get('/api/site-content', requireDatabaseReady, asyncHandler(async (_request,
   })
 }))
 
+app.get('/api/testimonials', requireDatabaseReady, asyncHandler(async (_request, response) => {
+  const result = await runQuery(
+    `
+      SELECT *
+      FROM testimonial_submissions
+      WHERE status = 'approved'
+      ORDER BY approved_at DESC NULLS LAST, created_at DESC
+    `,
+  )
+
+  response.json({
+    testimonials: result.rows.map((row) => mapPublicTestimonialRow(row)),
+  })
+}))
+
+app.post('/api/feedback', requireDatabaseReady, asyncHandler(async (request, response) => {
+  const feedbackInput = validateFeedbackPayload(request.body || {})
+
+  if (feedbackInput.error) {
+    response.status(400).json({ message: feedbackInput.error })
+    return
+  }
+
+  const result = await runQuery(
+    `
+      INSERT INTO feedback_messages (
+        full_name,
+        email,
+        email_normalized,
+        phone,
+        message,
+        source_url
+      ) VALUES ($1, $2, $3, $4, $5, $6)
+      RETURNING *
+    `,
+    [
+      feedbackInput.fullName,
+      feedbackInput.email,
+      feedbackInput.emailNormalized,
+      feedbackInput.phone || null,
+      feedbackInput.message,
+      String(request.headers.origin || config.publicAppUrl),
+    ],
+  )
+
+  response.status(201).json({
+    message: 'Feedback submitted successfully.',
+    feedback: mapFeedbackRow(result.rows[0]),
+  })
+}))
+
+app.post('/api/testimonials', requireDatabaseReady, asyncHandler(async (request, response) => {
+  const testimonialInput = validateTestimonialPayload(request.body || {})
+
+  if (testimonialInput.error) {
+    response.status(400).json({ message: testimonialInput.error })
+    return
+  }
+
+  const result = await runQuery(
+    `
+      INSERT INTO testimonial_submissions (
+        full_name,
+        email,
+        email_normalized,
+        role_label,
+        quote,
+        source_url
+      ) VALUES ($1, $2, $3, $4, $5, $6)
+      RETURNING *
+    `,
+    [
+      testimonialInput.fullName,
+      testimonialInput.email,
+      testimonialInput.emailNormalized,
+      testimonialInput.roleLabel || null,
+      testimonialInput.quote,
+      String(request.headers.origin || config.publicAppUrl),
+    ],
+  )
+
+  response.status(201).json({
+    message: 'Testimonial submitted and sent for admin approval.',
+    testimonial: mapTestimonialRow(result.rows[0]),
+  })
+}))
+
 app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async (request, response) => {
   const registrationInput = validateRegistrationPayload(request.body || {})
 
@@ -1467,6 +1661,133 @@ app.put(
     response.json({
       message: 'Website content updated successfully',
       content: mapSiteContentRow(result.rows[0]).content,
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/feedback',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (_request, response) => {
+    const result = await runQuery(
+      `
+        SELECT *
+        FROM feedback_messages
+        ORDER BY created_at DESC
+      `,
+    )
+
+    response.json({
+      feedback: result.rows.map((row) => mapFeedbackRow(row)),
+    })
+  }),
+)
+
+app.patch(
+  '/api/admin/feedback/:id',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    const feedbackId = Number(request.params.id)
+    const status = String(request.body?.status || '').trim().toLowerCase()
+
+    if (!Number.isInteger(feedbackId) || feedbackId <= 0) {
+      response.status(400).json({ message: 'Provide a valid feedback record id' })
+      return
+    }
+
+    if (!['new', 'reviewed', 'archived'].includes(status)) {
+      response.status(400).json({ message: 'Provide a valid feedback status' })
+      return
+    }
+
+    const result = await runQuery(
+      `
+        UPDATE feedback_messages
+        SET status = $2,
+            updated_at = NOW()
+        WHERE id = $1
+        RETURNING *
+      `,
+      [feedbackId, status],
+    )
+
+    if (!result.rows[0]) {
+      response.status(404).json({ message: 'Feedback record not found' })
+      return
+    }
+
+    response.json({
+      message: 'Feedback status updated successfully.',
+      feedback: mapFeedbackRow(result.rows[0]),
+    })
+  }),
+)
+
+app.get(
+  '/api/admin/testimonials',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (_request, response) => {
+    const result = await runQuery(
+      `
+        SELECT *
+        FROM testimonial_submissions
+        ORDER BY
+          CASE status
+            WHEN 'pending' THEN 0
+            WHEN 'approved' THEN 1
+            ELSE 2
+          END,
+          created_at DESC
+      `,
+    )
+
+    response.json({
+      testimonials: result.rows.map((row) => mapTestimonialRow(row)),
+    })
+  }),
+)
+
+app.patch(
+  '/api/admin/testimonials/:id',
+  requireAdminAuth,
+  requireDatabaseReady,
+  asyncHandler(async (request, response) => {
+    const testimonialId = Number(request.params.id)
+    const status = String(request.body?.status || '').trim().toLowerCase()
+
+    if (!Number.isInteger(testimonialId) || testimonialId <= 0) {
+      response.status(400).json({ message: 'Provide a valid testimonial record id' })
+      return
+    }
+
+    if (!['pending', 'approved', 'rejected'].includes(status)) {
+      response.status(400).json({ message: 'Provide a valid testimonial status' })
+      return
+    }
+
+    const result = await runQuery(
+      `
+        UPDATE testimonial_submissions
+        SET status = $2,
+            approved_at = CASE WHEN $2 = 'approved' THEN NOW() ELSE NULL END,
+            updated_at = NOW()
+        WHERE id = $1
+        RETURNING *
+      `,
+      [testimonialId, status],
+    )
+
+    if (!result.rows[0]) {
+      response.status(404).json({ message: 'Testimonial record not found' })
+      return
+    }
+
+    response.json({
+      message: 'Testimonial status updated successfully.',
+      testimonial: mapTestimonialRow(result.rows[0]),
     })
   }),
 )
