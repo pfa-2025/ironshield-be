@@ -71,9 +71,39 @@ pool.on('error', (error) => {
 
 app.disable('x-powered-by')
 
+function normalizeOrigin(value) {
+  return String(value || '').trim().replace(/\/+$/, '')
+}
+
+const allowedCorsOrigins = new Set([
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+  'https://ironshieldfinancial.com',
+  'https://www.ironshieldfinancial.com',
+  'https://ironshield-fe.tjdem.online',
+])
+
+function isAllowedCorsOrigin(origin) {
+  const normalizedOrigin = normalizeOrigin(origin)
+
+  if (!normalizedOrigin) {
+    return true
+  }
+
+  if (allowedCorsOrigins.has(normalizedOrigin)) {
+    return true
+  }
+
+  if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalizedOrigin)) {
+    return true
+  }
+
+  return false
+}
+
 const corsOptions = {
   origin(origin, callback) {
-    if (!origin || config.allowedOrigins.includes(origin)) {
+    if (isAllowedCorsOrigin(origin)) {
       callback(null, true)
       return
     }
