@@ -2907,11 +2907,23 @@ app.use((error, _request, response, _next) => {
   response.status(500).json({ message: 'Internal server error' })
 })
 
+async function initializeLocalStorage() {
+  try {
+    await ensureAdminFile()
+    await fs.mkdir(uploadsDir, { recursive: true })
+    await fs.mkdir(privateDocumentsDir, { recursive: true })
+  } catch (error) {
+    console.error('Local storage initialization failed:', error.message)
+  }
+}
+
+const initialization = Promise.all([
+  initializeLocalStorage(),
+  bootstrapDatabase(),
+])
+
 export async function startServer() {
-  await ensureAdminFile()
-  await fs.mkdir(uploadsDir, { recursive: true })
-  await fs.mkdir(privateDocumentsDir, { recursive: true })
-  await bootstrapDatabase()
+  await initialization
 
   app.listen(config.port, () => {
     console.log(`IronShield backend running on http://localhost:${config.port}`)
@@ -2923,6 +2935,8 @@ if (process.argv[1] === __filename) {
     console.error('Failed to start IronShield backend:', error)
     process.exit(1)
   })
+} else {
+  await initialization
 }
 
 export default app
