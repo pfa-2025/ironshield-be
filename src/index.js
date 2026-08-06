@@ -5,8 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import cors from 'cors'
 import express from 'express'
+import mysql from 'mysql2/promise'
 import multer from 'multer'
-import pg from 'pg'
 import { config } from './config.js'
 import {
   sendRegistrationConfirmation,
@@ -19,8 +19,6 @@ import {
   defaultSiteContent,
   siteContentKey,
 } from './siteContent.js'
-
-const { Pool } = pg
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -49,25 +47,20 @@ const s3Client =
       })
     : null
 
-const pool = new Pool(
-  config.database.connectionString
-    ? {
-        connectionString: config.database.connectionString,
-        ssl: config.database.ssl ? { rejectUnauthorized: false } : false,
-      }
-    : {
-        host: config.database.host,
-        port: config.database.port,
-        database: config.database.database,
-        user: config.database.user,
-        password: config.database.password,
-        ssl: config.database.ssl ? { rejectUnauthorized: false } : false,
-      },
-)
-
-pool.on('error', (error) => {
-  console.error('Unexpected PostgreSQL error:', error)
-})
+const pool = config.database.connectionString
+  ? mysql.createPool(config.database.connectionString)
+  : mysql.createPool({
+      host: config.database.host,
+      port: config.database.port,
+      database: config.database.database,
+      user: config.database.user,
+      password: config.database.password,
+      ssl: config.database.ssl ? { rejectUnauthorized: false } : undefined,
+      waitForConnections: true,
+      connectionLimit: 10,
+      queueLimit: 0,
+      multipleStatements: true,
+    })
 
 app.disable('x-powered-by')
 
@@ -294,6 +287,55 @@ function normalizeFolderName(value) {
   return normalized || 'General'
 }
 
+function parseJsonValue(value, fallback) {
+  if (value === null || value === undefined || value === '') {
+    return fallback
+  }
+
+  if (typeof value === 'object') {
+    return value
+  }
+
+  try {
+    return JSON.parse(value)
+  } catch {
+    return fallback
+  }
+}
+
+function toMySqlSql(text) {
+  return text
+    .replace(/\$(\d+)/g, '?')
+    .replace(/::jsonb/g, '')
+}
+
+function normalizeQueryResult(result) {
+  if (Array.isArray(result)) {
+    return {
+      rows: result,
+      rowCount: result.length,
+      insertId: 0,
+      affectedRows: result.length,
+    }
+  }
+
+  return {
+    rows: [],
+    rowCount: Number(result.affectedRows || 0),
+    insertId: Number(result.insertId || 0),
+    affectedRows: Number(result.affectedRows || 0),
+  }
+}
+
+async function executeQuery(executor, text, params = []) {
+  const [result] = await executor.query(toMySqlSql(text), params)
+  return normalizeQueryResult(result)
+}
+
+function isDuplicateEntryError(error) {
+  return error?.code === 'ER_DUP_ENTRY'
+}
+
 function formatDate(date) {
   return new Intl.DateTimeFormat('en-US', {
     month: 'long',
@@ -338,6 +380,7 @@ function mapEventRow(row) {
   const registrations = Number(row.registrations_count || 0)
   const capacity = Number(row.capacity)
   const soldOut = registrations >= capacity || row.status === 'sold_out'
+  const learnings = parseJsonValue(row.learnings, [])
 
   return {
     id: Number(row.id),
@@ -347,7 +390,7 @@ function mapEventRow(row) {
     title: row.title,
     description: row.description,
     details: row.details,
-    learnings: Array.isArray(row.learnings) ? row.learnings : [],
+    learnings: Array.isArray(learnings) ? learnings : [],
     date: formatDate(row.starts_at),
     time: formatTimeRange(row.starts_at, row.ends_at),
     location: row.location,
@@ -573,6 +616,8 @@ function extractCalendlyWebhookPayload(body) {
 }
 
 function mapThoughtRow(row) {
+  const sections = parseJsonValue(row.sections, [])
+
   return {
     id: Number(row.id),
     slug: row.slug,
@@ -583,7 +628,7 @@ function mapThoughtRow(row) {
     readTime: row.read_time,
     author: row.author,
     intro: row.intro,
-    sections: Array.isArray(row.sections) ? row.sections : [],
+    sections: Array.isArray(sections) ? sections : [],
     bannerImageUrl: row.banner_image_url || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -591,9 +636,11 @@ function mapThoughtRow(row) {
 }
 
 function mapSiteContentRow(row) {
+  const content = parseJsonValue(row.content_json, cloneDefaultSiteContent())
+
   return {
     contentKey: row.content_key,
-    content: row.content_json || cloneDefaultSiteContent(),
+    content: content && typeof content === 'object' ? content : cloneDefaultSiteContent(),
     updatedAt: row.updated_at,
   }
 }
@@ -996,7 +1043,50 @@ async function requireAdminAuth(request, response, next) {
 }
 
 async function runQuery(text, params = []) {
-  return pool.query(text, params)
+  return executeQuery(pool, text, params)
+}
+
+async function runConnectionQuery(connection, text, params = []) {
+  return executeQuery(connection, text, params)
+}
+
+async function insertAndFetchRow({
+  executor = pool,
+  insertSql,
+  insertParams = [],
+  selectSql,
+  selectParams,
+}) {
+  const insertResult = await executeQuery(executor, insertSql, insertParams)
+
+  if (!insertResult.insertId && !selectParams) {
+    return null
+  }
+
+  const result = await executeQuery(
+    executor,
+    selectSql,
+    selectParams || [insertResult.insertId],
+  )
+
+  return result.rows[0] || null
+}
+
+async function updateAndFetchRow({
+  executor = pool,
+  updateSql,
+  updateParams = [],
+  selectSql,
+  selectParams,
+}) {
+  const updateResult = await executeQuery(executor, updateSql, updateParams)
+
+  if (!updateResult.rowCount) {
+    return null
+  }
+
+  const result = await executeQuery(executor, selectSql, selectParams)
+  return result.rows[0] || null
 }
 
 function uploadSingleImage(request, response) {
@@ -1047,14 +1137,14 @@ function requireDatabaseReady(_request, response, next) {
   response.status(503).json({
     message:
       databaseErrorMessage ||
-      'Database is unavailable. Check PostgreSQL and backend environment configuration.',
+      'Database is unavailable. Check MySQL and backend environment configuration.',
   })
 }
 
 async function ensureDatabase() {
   await runQuery(schemaSql)
 
-  const eventCountResult = await runQuery('SELECT COUNT(*)::int AS count FROM events')
+  const eventCountResult = await runQuery('SELECT COUNT(*) AS count FROM events')
   const eventCount = eventCountResult.rows[0]?.count || 0
 
   if (eventCount === 0) {
@@ -1078,7 +1168,7 @@ async function ensureDatabase() {
             accent_key,
             status
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15
+            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
           )
         `,
         [
@@ -1102,7 +1192,7 @@ async function ensureDatabase() {
     }
   }
 
-  const thoughtCountResult = await runQuery('SELECT COUNT(*)::int AS count FROM thoughts')
+  const thoughtCountResult = await runQuery('SELECT COUNT(*) AS count FROM thoughts')
   const thoughtCount = thoughtCountResult.rows[0]?.count || 0
 
   if (thoughtCount === 0) {
@@ -1120,7 +1210,7 @@ async function ensureDatabase() {
             intro,
             sections
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb
+            $1, $2, $3, $4, $5, $6, $7, $8, $9
           )
         `,
         [
@@ -1139,7 +1229,7 @@ async function ensureDatabase() {
   }
 
   const siteContentCountResult = await runQuery(
-    'SELECT COUNT(*)::int AS count FROM site_content WHERE content_key = $1',
+    'SELECT COUNT(*) AS count FROM site_content WHERE content_key = $1',
     [siteContentKey],
   )
 
@@ -1149,7 +1239,7 @@ async function ensureDatabase() {
     await runQuery(
       `
         INSERT INTO site_content (content_key, content_json)
-        VALUES ($1, $2::jsonb)
+        VALUES ($1, $2)
       `,
       [siteContentKey, JSON.stringify(defaultSiteContent)],
     )
@@ -1161,12 +1251,12 @@ async function bootstrapDatabase() {
     await ensureDatabase()
     databaseReady = true
     databaseErrorMessage = ''
-    console.log('PostgreSQL connection ready.')
+    console.log('MySQL connection ready.')
   } catch (error) {
     databaseReady = false
     databaseErrorMessage =
-      'Database is unavailable. Check PostgreSQL and backend environment configuration.'
-    console.error('PostgreSQL bootstrap failed:', error.message)
+      'Database is unavailable. Check MySQL and backend environment configuration.'
+    console.error('MySQL bootstrap failed:', error.message)
   }
 }
 
@@ -1174,13 +1264,18 @@ function getEventListSql(whereClause = '') {
   return `
     SELECT
       events.*,
-      COUNT(event_registrations.id)::int AS registrations_count
+      COALESCE(event_registration_counts.registrations_count, 0) AS registrations_count
     FROM events
-    LEFT JOIN event_registrations
-      ON event_registrations.event_id = events.id
-      AND event_registrations.status = 'registered'
+    LEFT JOIN (
+      SELECT
+        event_id,
+        COUNT(*) AS registrations_count
+      FROM event_registrations
+      WHERE status = 'registered'
+      GROUP BY event_id
+    ) AS event_registration_counts
+      ON event_registration_counts.event_id = events.id
     ${whereClause}
-    GROUP BY events.id
     ORDER BY events.starts_at ASC
   `
 }
@@ -1240,7 +1335,7 @@ app.get('/api/thoughts', requireDatabaseReady, asyncHandler(async (_request, res
     `
       SELECT *
       FROM thoughts
-      ORDER BY TO_DATE(published_at, 'FMMonth DD, YYYY') DESC, created_at DESC
+      ORDER BY STR_TO_DATE(published_at, '%M %e, %Y') DESC, created_at DESC
     `,
   )
 
@@ -1279,7 +1374,7 @@ app.get('/api/testimonials', requireDatabaseReady, asyncHandler(async (_request,
       SELECT *
       FROM testimonial_submissions
       WHERE status = 'approved'
-      ORDER BY approved_at DESC NULLS LAST, created_at DESC
+      ORDER BY approved_at IS NULL ASC, approved_at DESC, created_at DESC
     `,
   )
 
@@ -1296,8 +1391,8 @@ app.post('/api/feedback', requireDatabaseReady, asyncHandler(async (request, res
     return
   }
 
-  const result = await runQuery(
-    `
+  const feedbackRow = await insertAndFetchRow({
+    insertSql: `
       INSERT INTO feedback_messages (
         full_name,
         email,
@@ -1306,9 +1401,8 @@ app.post('/api/feedback', requireDatabaseReady, asyncHandler(async (request, res
         message,
         source_url
       ) VALUES ($1, $2, $3, $4, $5, $6)
-      RETURNING *
     `,
-    [
+    insertParams: [
       feedbackInput.fullName,
       feedbackInput.email,
       feedbackInput.emailNormalized,
@@ -1316,11 +1410,12 @@ app.post('/api/feedback', requireDatabaseReady, asyncHandler(async (request, res
       feedbackInput.message,
       String(request.headers.origin || config.publicAppUrl),
     ],
-  )
+    selectSql: 'SELECT * FROM feedback_messages WHERE id = $1',
+  })
 
   response.status(201).json({
     message: 'Feedback submitted successfully.',
-    feedback: mapFeedbackRow(result.rows[0]),
+    feedback: mapFeedbackRow(feedbackRow),
   })
 }))
 
@@ -1332,8 +1427,8 @@ app.post('/api/testimonials', requireDatabaseReady, asyncHandler(async (request,
     return
   }
 
-  const result = await runQuery(
-    `
+  const testimonialRow = await insertAndFetchRow({
+    insertSql: `
       INSERT INTO testimonial_submissions (
         full_name,
         email,
@@ -1342,9 +1437,8 @@ app.post('/api/testimonials', requireDatabaseReady, asyncHandler(async (request,
         quote,
         source_url
       ) VALUES ($1, $2, $3, $4, $5, $6)
-      RETURNING *
     `,
-    [
+    insertParams: [
       testimonialInput.fullName,
       testimonialInput.email,
       testimonialInput.emailNormalized,
@@ -1352,11 +1446,12 @@ app.post('/api/testimonials', requireDatabaseReady, asyncHandler(async (request,
       testimonialInput.quote,
       String(request.headers.origin || config.publicAppUrl),
     ],
-  )
+    selectSql: 'SELECT * FROM testimonial_submissions WHERE id = $1',
+  })
 
   response.status(201).json({
     message: 'Testimonial submitted and sent for admin approval.',
-    testimonial: mapTestimonialRow(result.rows[0]),
+    testimonial: mapTestimonialRow(testimonialRow),
   })
 }))
 
@@ -1368,20 +1463,21 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
     return
   }
 
-  const client = await pool.connect()
+  const client = await pool.getConnection()
   let eventForEmail
   let registrationForEmail
 
   try {
-    await client.query('BEGIN')
+    await client.beginTransaction()
 
-    const eventResult = await client.query(
+    const eventResult = await runConnectionQuery(
+      client,
       `
         SELECT
           events.*
         FROM events
         WHERE events.slug = $1
-        FOR UPDATE OF events
+        FOR UPDATE
       `,
       [request.params.slug],
     )
@@ -1389,16 +1485,17 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
     const eventRow = eventResult.rows[0]
 
     if (!eventRow) {
-      await client.query('ROLLBACK')
+      await client.rollback()
       response.status(404).json({ message: 'Event not found' })
       return
     }
 
     const event = mapEventRow(eventRow)
 
-    const countResult = await client.query(
+    const countResult = await runConnectionQuery(
+      client,
       `
-        SELECT COUNT(*)::int AS count
+        SELECT COUNT(*) AS count
         FROM event_registrations
         WHERE event_id = $1 AND status = 'registered'
       `,
@@ -1411,19 +1508,20 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
     event.soldOut = currentRegistrations >= event.capacity || event.status === 'sold_out'
 
     if (event.status === 'inactive') {
-      await client.query('ROLLBACK')
+      await client.rollback()
       response.status(400).json({ message: 'Registration is closed for this event' })
       return
     }
 
     if (event.soldOut) {
-      await client.query('ROLLBACK')
+      await client.rollback()
       response.status(409).json({ message: 'This event is already full' })
       return
     }
 
-    const registrationResult = await client.query(
-      `
+    const registrationRow = await insertAndFetchRow({
+      executor: client,
+      insertSql: `
         INSERT INTO event_registrations (
           event_id,
           full_name,
@@ -1433,9 +1531,8 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
           notes,
           source_url
         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-        RETURNING *
       `,
-      [
+      insertParams: [
         event.id,
         registrationInput.fullName,
         registrationInput.email,
@@ -1444,14 +1541,16 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
         registrationInput.notes || null,
         String(request.headers.origin || config.publicAppUrl),
       ],
-    )
+      selectSql: 'SELECT * FROM event_registrations WHERE id = $1',
+    })
 
-    const registration = mapRegistrationRow(registrationResult.rows[0])
+    const registration = mapRegistrationRow(registrationRow)
 
     const nextCount = currentRegistrations + 1
 
     if (nextCount >= event.capacity) {
-      await client.query(
+      await runConnectionQuery(
+        client,
         `
           UPDATE events
           SET status = 'sold_out', updated_at = NOW()
@@ -1461,7 +1560,7 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
       )
     }
 
-    await client.query('COMMIT')
+    await client.commit()
 
     eventForEmail = {
       ...event,
@@ -1470,9 +1569,9 @@ app.post('/api/events/:slug/register', requireDatabaseReady, asyncHandler(async 
     }
     registrationForEmail = registration
   } catch (error) {
-    await client.query('ROLLBACK')
+    await client.rollback()
 
-    if (error.code === '23505') {
+    if (isDuplicateEntryError(error)) {
       response
         .status(409)
         .json({ message: 'This email is already registered for the event' })
@@ -1573,8 +1672,8 @@ app.post('/api/appointments', requireDatabaseReady, asyncHandler(async (request,
     return
   }
 
-  const result = await runQuery(
-    `
+  const appointmentRow = await insertAndFetchRow({
+    insertSql: `
       INSERT INTO appointment_requests (
         full_name,
         email,
@@ -1585,9 +1684,8 @@ app.post('/api/appointments', requireDatabaseReady, asyncHandler(async (request,
         message,
         source_url
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      RETURNING *
     `,
-    [
+    insertParams: [
       appointmentInput.fullName,
       appointmentInput.email,
       appointmentInput.emailNormalized,
@@ -1597,11 +1695,12 @@ app.post('/api/appointments', requireDatabaseReady, asyncHandler(async (request,
       appointmentInput.message || null,
       String(request.headers.origin || config.publicAppUrl),
     ],
-  )
+    selectSql: 'SELECT * FROM appointment_requests WHERE id = $1',
+  })
 
   response.status(201).json({
     message: 'Appointment request saved successfully.',
-    appointment: mapAppointmentRow(result.rows[0]),
+    appointment: mapAppointmentRow(appointmentRow),
   })
 }))
 
@@ -1618,8 +1717,8 @@ app.post('/api/webhooks/calendly', requireDatabaseReady, asyncHandler(async (req
     return
   }
 
-  const result = await runQuery(
-    `
+  const bookingRow = await insertAndFetchRow({
+    insertSql: `
       INSERT INTO calendly_bookings (
         calendly_event_uri,
         calendly_invitee_uri,
@@ -1636,10 +1735,9 @@ app.post('/api/webhooks/calendly', requireDatabaseReady, asyncHandler(async (req
         source_url,
         status,
         raw_payload
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb)
-      RETURNING *
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
     `,
-    [
+    insertParams: [
       calendlyInput.calendlyEventUri || null,
       calendlyInput.calendlyInviteeUri || null,
       calendlyInput.fullName,
@@ -1656,11 +1754,12 @@ app.post('/api/webhooks/calendly', requireDatabaseReady, asyncHandler(async (req
       calendlyInput.status,
       JSON.stringify(calendlyInput.rawPayload || {}),
     ],
-  )
+    selectSql: 'SELECT * FROM calendly_bookings WHERE id = $1',
+  })
 
   response.status(201).json({
     message: 'Calendly booking saved successfully.',
-    booking: mapCalendlyBookingRow(result.rows[0]),
+    booking: mapCalendlyBookingRow(bookingRow),
   })
 }))
 
@@ -1676,16 +1775,20 @@ app.put(
       return
     }
 
-    const result = await runQuery(
+    await runQuery(
       `
         INSERT INTO site_content (content_key, content_json, updated_at)
-        VALUES ($1, $2::jsonb, NOW())
-        ON CONFLICT (content_key) DO UPDATE
-        SET content_json = EXCLUDED.content_json,
-            updated_at = NOW()
-        RETURNING *
+        VALUES ($1, $2, NOW())
+        ON DUPLICATE KEY UPDATE
+          content_json = VALUES(content_json),
+          updated_at = NOW()
       `,
       [siteContentKey, JSON.stringify(content)],
+    )
+
+    const result = await runQuery(
+      'SELECT * FROM site_content WHERE content_key = $1',
+      [siteContentKey],
     )
 
     response.json({
@@ -1732,25 +1835,26 @@ app.patch(
       return
     }
 
-    const result = await runQuery(
-      `
+    const feedbackRow = await updateAndFetchRow({
+      updateSql: `
         UPDATE feedback_messages
         SET status = $2,
             updated_at = NOW()
         WHERE id = $1
-        RETURNING *
       `,
-      [feedbackId, status],
-    )
+      updateParams: [feedbackId, status],
+      selectSql: 'SELECT * FROM feedback_messages WHERE id = $1',
+      selectParams: [feedbackId],
+    })
 
-    if (!result.rows[0]) {
+    if (!feedbackRow) {
       response.status(404).json({ message: 'Feedback record not found' })
       return
     }
 
     response.json({
       message: 'Feedback status updated successfully.',
-      feedback: mapFeedbackRow(result.rows[0]),
+      feedback: mapFeedbackRow(feedbackRow),
     })
   }),
 )
@@ -1798,26 +1902,27 @@ app.patch(
       return
     }
 
-    const result = await runQuery(
-      `
+    const testimonialRow = await updateAndFetchRow({
+      updateSql: `
         UPDATE testimonial_submissions
         SET status = $2,
             approved_at = CASE WHEN $2 = 'approved' THEN NOW() ELSE NULL END,
             updated_at = NOW()
         WHERE id = $1
-        RETURNING *
       `,
-      [testimonialId, status],
-    )
+      updateParams: [testimonialId, status],
+      selectSql: 'SELECT * FROM testimonial_submissions WHERE id = $1',
+      selectParams: [testimonialId],
+    })
 
-    if (!result.rows[0]) {
+    if (!testimonialRow) {
       response.status(404).json({ message: 'Testimonial record not found' })
       return
     }
 
     response.json({
       message: 'Testimonial status updated successfully.',
-      testimonial: mapTestimonialRow(result.rows[0]),
+      testimonial: mapTestimonialRow(testimonialRow),
     })
   }),
 )
@@ -1896,8 +2001,8 @@ app.post(
     }
 
     const storedFilename = await persistPrivateDocument(request.file)
-    const result = await runQuery(
-      `
+    const documentRow = await insertAndFetchRow({
+      insertSql: `
         INSERT INTO admin_documents (
           folder_name,
           stored_filename,
@@ -1906,9 +2011,8 @@ app.post(
           size_bytes,
           uploaded_by
         ) VALUES ($1, $2, $3, $4, $5, $6)
-        RETURNING *
       `,
-      [
+      insertParams: [
         folderName,
         storedFilename,
         request.file.originalname || 'document',
@@ -1916,11 +2020,12 @@ app.post(
         request.file.size || 0,
         request.admin?.username || 'admin',
       ],
-    )
+      selectSql: 'SELECT * FROM admin_documents WHERE id = $1',
+    })
 
     response.status(201).json({
       message: 'Document uploaded to private storage successfully',
-      document: mapAdminDocumentRow(result.rows[0]),
+      document: mapAdminDocumentRow(documentRow),
     })
   }),
 )
@@ -1965,17 +2070,19 @@ app.delete(
   requireAdminAuth,
   requireDatabaseReady,
   asyncHandler(async (request, response) => {
-    const result = await runQuery(
-      'DELETE FROM admin_documents WHERE id = $1 RETURNING *',
+    const lookupResult = await runQuery(
+      'SELECT * FROM admin_documents WHERE id = $1',
       [request.params.id],
     )
 
-    const document = result.rows[0]
+    const document = lookupResult.rows[0]
 
     if (!document) {
       response.status(404).json({ message: 'Document not found' })
       return
     }
+
+    await runQuery('DELETE FROM admin_documents WHERE id = $1', [request.params.id])
 
     const filePath = path.join(privateDocumentsDir, document.stored_filename)
     await fs.rm(filePath, { force: true })
@@ -2082,25 +2189,26 @@ app.post(
     }
 
     const bannerImageUrl = await persistUploadedImage(request.file)
-    const result = await runQuery(
-      `
+    const eventRow = await updateAndFetchRow({
+      updateSql: `
         UPDATE events
         SET banner_image_url = $1,
             updated_at = NOW()
         WHERE id = $2
-        RETURNING *
       `,
-      [bannerImageUrl, request.params.id],
-    )
+      updateParams: [bannerImageUrl, request.params.id],
+      selectSql: 'SELECT * FROM events WHERE id = $1',
+      selectParams: [request.params.id],
+    })
 
-    if (!result.rows[0]) {
+    if (!eventRow) {
       response.status(404).json({ message: 'Event not found' })
       return
     }
 
     const countResult = await runQuery(
       `
-        SELECT COUNT(*)::int AS count
+        SELECT COUNT(*) AS count
         FROM event_registrations
         WHERE event_id = $1 AND status = 'registered'
       `,
@@ -2110,7 +2218,7 @@ app.post(
     response.json({
       message: 'Event banner uploaded successfully',
       event: mapEventRow({
-        ...result.rows[0],
+        ...eventRow,
         registrations_count: countResult.rows[0].count,
       }),
     })
@@ -2324,18 +2432,9 @@ app.delete(
     }
 
     const [registrationsResult, appointmentsResult, calendlyBookingsResult] = await Promise.all([
-      runQuery(
-        'DELETE FROM event_registrations WHERE email_normalized = $1 RETURNING id',
-        [emailNormalized],
-      ),
-      runQuery(
-        'DELETE FROM appointment_requests WHERE email_normalized = $1 RETURNING id',
-        [emailNormalized],
-      ),
-      runQuery(
-        'DELETE FROM calendly_bookings WHERE email_normalized = $1 RETURNING id',
-        [emailNormalized],
-      ),
+      runQuery('DELETE FROM event_registrations WHERE email_normalized = $1', [emailNormalized]),
+      runQuery('DELETE FROM appointment_requests WHERE email_normalized = $1', [emailNormalized]),
+      runQuery('DELETE FROM calendly_bookings WHERE email_normalized = $1', [emailNormalized]),
     ])
 
     const deletedCount =
@@ -2364,21 +2463,21 @@ app.get(
       thoughtsResult,
       usersSummaryResult,
     ] = await Promise.all([
-      runQuery('SELECT COUNT(*)::int AS count FROM appointment_requests'),
-      runQuery('SELECT COUNT(*)::int AS count FROM calendly_bookings'),
+      runQuery('SELECT COUNT(*) AS count FROM appointment_requests'),
+      runQuery('SELECT COUNT(*) AS count FROM calendly_bookings'),
       runQuery(
         `
-          SELECT COUNT(*)::int AS count
+          SELECT COUNT(*) AS count
           FROM (
-            SELECT created_at FROM appointment_requests WHERE created_at >= NOW() - INTERVAL '7 days'
+            SELECT created_at FROM appointment_requests WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
             UNION ALL
-            SELECT created_at FROM calendly_bookings WHERE created_at >= NOW() - INTERVAL '7 days'
+            SELECT created_at FROM calendly_bookings WHERE created_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)
           ) AS recent_appointments
         `,
       ),
       runQuery(
         `
-          SELECT COUNT(*)::int AS count, MIN(starts_at) AS next_starts_at
+          SELECT COUNT(*) AS count, MIN(starts_at) AS next_starts_at
           FROM events
           WHERE status = 'active'
             AND starts_at >= NOW()
@@ -2386,7 +2485,7 @@ app.get(
       ),
       runQuery(
         `
-          SELECT COUNT(*)::int AS count, MAX(created_at) AS last_created_at
+          SELECT COUNT(*) AS count, MAX(created_at) AS last_created_at
           FROM thoughts
         `,
       ),
@@ -2405,8 +2504,13 @@ app.get(
             GROUP BY email_normalized
           )
           SELECT
-            COUNT(*)::int AS total_users,
-            COUNT(*) FILTER (WHERE first_seen_at >= NOW() - INTERVAL '7 days')::int AS new_users_this_week
+            COUNT(*) AS total_users,
+            SUM(
+              CASE
+                WHEN first_seen_at >= DATE_SUB(NOW(), INTERVAL 7 DAY) THEN 1
+                ELSE 0
+              END
+            ) AS new_users_this_week
           FROM first_seen
         `,
       ),
@@ -2438,8 +2542,8 @@ app.post('/api/admin/events', requireAdminAuth, requireDatabaseReady, asyncHandl
   }
 
   try {
-    const result = await runQuery(
-      `
+    const eventRow = await insertAndFetchRow({
+      insertSql: `
         INSERT INTO events (
           slug,
           type,
@@ -2457,11 +2561,10 @@ app.post('/api/admin/events', requireAdminAuth, requireDatabaseReady, asyncHandl
           accent_key,
           status
         ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14, $15, $16
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
         )
-        RETURNING *
       `,
-      [
+      insertParams: [
         payload.slug,
         payload.type,
         payload.theme,
@@ -2478,17 +2581,18 @@ app.post('/api/admin/events', requireAdminAuth, requireDatabaseReady, asyncHandl
         payload.accentKey,
         payload.status,
       ],
-    )
+      selectSql: 'SELECT * FROM events WHERE id = $1',
+    })
 
     response.status(201).json({
       message: 'Event created successfully',
       event: mapEventRow({
-        ...result.rows[0],
+        ...eventRow,
         registrations_count: 0,
       }),
     })
   } catch (error) {
-    if (error.code === '23505') {
+    if (isDuplicateEntryError(error)) {
       response.status(409).json({ message: 'An event with this slug already exists' })
       return
     }
@@ -2506,8 +2610,8 @@ app.put('/api/admin/events/:id', requireAdminAuth, requireDatabaseReady, asyncHa
   }
 
   try {
-    const result = await runQuery(
-      `
+    const eventRow = await updateAndFetchRow({
+      updateSql: `
         UPDATE events
         SET
           slug = $1,
@@ -2516,7 +2620,7 @@ app.put('/api/admin/events/:id', requireAdminAuth, requireDatabaseReady, asyncHa
           title = $4,
           description = $5,
           details = $6,
-          learnings = $7::jsonb,
+          learnings = $7,
           location = $8,
           meeting_provider = $9,
           meeting_url = $10,
@@ -2527,9 +2631,8 @@ app.put('/api/admin/events/:id', requireAdminAuth, requireDatabaseReady, asyncHa
           status = $15,
           updated_at = NOW()
         WHERE id = $16
-        RETURNING *
       `,
-      [
+      updateParams: [
         payload.slug,
         payload.type,
         payload.theme,
@@ -2547,16 +2650,18 @@ app.put('/api/admin/events/:id', requireAdminAuth, requireDatabaseReady, asyncHa
         payload.status,
         request.params.id,
       ],
-    )
+      selectSql: 'SELECT * FROM events WHERE id = $1',
+      selectParams: [request.params.id],
+    })
 
-    if (!result.rows[0]) {
+    if (!eventRow) {
       response.status(404).json({ message: 'Event not found' })
       return
     }
 
     const countResult = await runQuery(
       `
-        SELECT COUNT(*)::int AS count
+        SELECT COUNT(*) AS count
         FROM event_registrations
         WHERE event_id = $1 AND status = 'registered'
       `,
@@ -2566,12 +2671,12 @@ app.put('/api/admin/events/:id', requireAdminAuth, requireDatabaseReady, asyncHa
     response.json({
       message: 'Event updated successfully',
       event: mapEventRow({
-        ...result.rows[0],
+        ...eventRow,
         registrations_count: countResult.rows[0].count,
       }),
     })
   } catch (error) {
-    if (error.code === '23505') {
+    if (isDuplicateEntryError(error)) {
       response.status(409).json({ message: 'An event with this slug already exists' })
       return
     }
@@ -2585,11 +2690,11 @@ app.delete(
   requireAdminAuth,
   requireDatabaseReady,
   asyncHandler(async (request, response) => {
-    const result = await runQuery('DELETE FROM events WHERE id = $1 RETURNING id', [
+    const result = await runQuery('DELETE FROM events WHERE id = $1', [
       request.params.id,
     ])
 
-    if (!result.rows[0]) {
+    if (!result.rowCount) {
       response.status(404).json({ message: 'Event not found' })
       return
     }
@@ -2621,8 +2726,8 @@ app.post('/api/admin/thoughts', requireAdminAuth, requireDatabaseReady, asyncHan
   }
 
   try {
-    const result = await runQuery(
-      `
+    const thoughtRow = await insertAndFetchRow({
+      insertSql: `
         INSERT INTO thoughts (
           slug,
           category,
@@ -2634,11 +2739,10 @@ app.post('/api/admin/thoughts', requireAdminAuth, requireDatabaseReady, asyncHan
           intro,
           sections
         ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb
+          $1, $2, $3, $4, $5, $6, $7, $8, $9
         )
-        RETURNING *
       `,
-      [
+      insertParams: [
         payload.slug,
         payload.category,
         payload.title,
@@ -2649,14 +2753,15 @@ app.post('/api/admin/thoughts', requireAdminAuth, requireDatabaseReady, asyncHan
         payload.intro,
         JSON.stringify(payload.sections),
       ],
-    )
+      selectSql: 'SELECT * FROM thoughts WHERE id = $1',
+    })
 
     response.status(201).json({
       message: 'Thought created successfully',
-      thought: mapThoughtRow(result.rows[0]),
+      thought: mapThoughtRow(thoughtRow),
     })
   } catch (error) {
-    if (error.code === '23505') {
+    if (isDuplicateEntryError(error)) {
       response.status(409).json({ message: 'A thought with this slug already exists' })
       return
     }
@@ -2674,8 +2779,8 @@ app.put('/api/admin/thoughts/:id', requireAdminAuth, requireDatabaseReady, async
   }
 
   try {
-    const result = await runQuery(
-      `
+    const thoughtRow = await updateAndFetchRow({
+      updateSql: `
         UPDATE thoughts
         SET
           slug = $1,
@@ -2686,12 +2791,11 @@ app.put('/api/admin/thoughts/:id', requireAdminAuth, requireDatabaseReady, async
           read_time = $6,
           author = $7,
           intro = $8,
-          sections = $9::jsonb,
+          sections = $9,
           updated_at = NOW()
         WHERE id = $10
-        RETURNING *
       `,
-      [
+      updateParams: [
         payload.slug,
         payload.category,
         payload.title,
@@ -2703,19 +2807,21 @@ app.put('/api/admin/thoughts/:id', requireAdminAuth, requireDatabaseReady, async
         JSON.stringify(payload.sections),
         request.params.id,
       ],
-    )
+      selectSql: 'SELECT * FROM thoughts WHERE id = $1',
+      selectParams: [request.params.id],
+    })
 
-    if (!result.rows[0]) {
+    if (!thoughtRow) {
       response.status(404).json({ message: 'Thought not found' })
       return
     }
 
     response.json({
       message: 'Thought updated successfully',
-      thought: mapThoughtRow(result.rows[0]),
+      thought: mapThoughtRow(thoughtRow),
     })
   } catch (error) {
-    if (error.code === '23505') {
+    if (isDuplicateEntryError(error)) {
       response.status(409).json({ message: 'A thought with this slug already exists' })
       return
     }
@@ -2729,11 +2835,11 @@ app.delete(
   requireAdminAuth,
   requireDatabaseReady,
   asyncHandler(async (request, response) => {
-    const result = await runQuery('DELETE FROM thoughts WHERE id = $1 RETURNING id', [
+    const result = await runQuery('DELETE FROM thoughts WHERE id = $1', [
       request.params.id,
     ])
 
-    if (!result.rows[0]) {
+    if (!result.rowCount) {
       response.status(404).json({ message: 'Thought not found' })
       return
     }
@@ -2755,25 +2861,26 @@ app.post(
     }
 
     const bannerImageUrl = await persistUploadedImage(request.file)
-    const result = await runQuery(
-      `
+    const thoughtRow = await updateAndFetchRow({
+      updateSql: `
         UPDATE thoughts
         SET banner_image_url = $1,
             updated_at = NOW()
         WHERE id = $2
-        RETURNING *
       `,
-      [bannerImageUrl, request.params.id],
-    )
+      updateParams: [bannerImageUrl, request.params.id],
+      selectSql: 'SELECT * FROM thoughts WHERE id = $1',
+      selectParams: [request.params.id],
+    })
 
-    if (!result.rows[0]) {
+    if (!thoughtRow) {
       response.status(404).json({ message: 'Thought not found' })
       return
     }
 
     response.json({
       message: 'Thought banner uploaded successfully',
-      thought: mapThoughtRow(result.rows[0]),
+      thought: mapThoughtRow(thoughtRow),
     })
   }),
 )

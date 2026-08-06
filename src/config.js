@@ -71,12 +71,24 @@ export const config = {
   ),
   database: {
     connectionString: textEnv('DATABASE_URL', ''),
-    host: textEnv('PGHOST', '127.0.0.1'),
-    port: numberEnv('PGPORT', 5432),
-    database: textEnv('PGDATABASE', 'ironshield_db'),
-    user: textEnv('PGUSER', 'ironshield_user'),
-    password: textEnv('PGPASSWORD', 'change_me'),
-    ssl: booleanEnv('PGSSL', false),
+    host: textEnv('MYSQL_HOST', textEnv('DB_HOST', '127.0.0.1')),
+    port: numberEnv('MYSQL_PORT', numberEnv('DB_PORT', 3306)),
+    database: textEnv(
+      'MYSQL_DATABASE',
+      textEnv('DB_NAME', 'ironshield_db'),
+    ),
+    user: textEnv(
+      'MYSQL_USER',
+      textEnv('DB_USER', 'ironshield_user'),
+    ),
+    password: textEnv(
+      'MYSQL_PASSWORD',
+      textEnv('DB_PASSWORD', 'change_me'),
+    ),
+    ssl: booleanEnv(
+      'MYSQL_SSL',
+      booleanEnv('DB_SSL', false),
+    ),
   },
   smtp: {
     host: textEnv('SMTP_HOST', 'smtp.example.com'),

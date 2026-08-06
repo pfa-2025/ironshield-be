@@ -1,11 +1,11 @@
 # IronShield Backend
 
-Express backend for admin auth, event registration, thought/event banner uploads, PostgreSQL storage, and email delivery.
+Express backend for admin auth, event registration, thought/event banner uploads, MySQL storage, and email delivery.
 
 ## Main stack
 
 - Express
-- PostgreSQL
+- MySQL
 - Nodemailer
 - Multer
 
@@ -33,12 +33,12 @@ ALLOWED_ORIGINS=
 ADMIN_USERNAME=
 ADMIN_INITIAL_PASSWORD=
 ADMIN_TOKEN_SECRET=
-PGHOST=
-PGPORT=
-PGDATABASE=
-PGUSER=
-PGPASSWORD=
-PGSSL=
+MYSQL_HOST=
+MYSQL_PORT=
+MYSQL_DATABASE=
+MYSQL_USER=
+MYSQL_PASSWORD=
+MYSQL_SSL=
 SMTP_HOST=
 SMTP_PORT=
 SMTP_SECURE=
@@ -46,6 +46,18 @@ SMTP_USER=
 SMTP_PASS=
 SMTP_FROM=
 SMTP_REPLY_TO=
+```
+
+For one-time migration from the old PostgreSQL database, the export script also supports:
+
+```env
+SOURCE_DATABASE_URL=
+SOURCE_PGHOST=
+SOURCE_PGPORT=
+SOURCE_PGDATABASE=
+SOURCE_PGUSER=
+SOURCE_PGPASSWORD=
+SOURCE_PGSSL=
 ```
 
 ## What this backend handles
@@ -69,4 +81,5 @@ SMTP_REPLY_TO=
 ```bash
 npm run dev
 npm run start
+npm run migrate:data:mysql
 ```

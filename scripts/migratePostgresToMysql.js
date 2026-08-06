@@ -1,0 +1,286 @@
+import 'dotenv/config'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import mysql from 'mysql2/promise'
+import pg from 'pg'
+import { schemaSql } from '../src/schema.js'
+
+const { Pool } = pg
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+
+const tablesInInsertOrder = [
+  { name: 'events', orderBy: 'id' },
+  { name: 'thoughts', orderBy: 'id' },
+  { name: 'site_content', orderBy: 'content_key' },
+  { name: 'feedback_messages', orderBy: 'id' },
+  { name: 'testimonial_submissions', orderBy: 'id' },
+  { name: 'appointment_requests', orderBy: 'id' },
+  { name: 'calendly_bookings', orderBy: 'id' },
+  { name: 'event_registrations', orderBy: 'id' },
+  { name: 'email_logs', orderBy: 'id' },
+  { name: 'admin_documents', orderBy: 'id' },
+]
+
+const tablesInDeleteOrder = [
+  'email_logs',
+  'event_registrations',
+  'calendly_bookings',
+  'appointment_requests',
+  'testimonial_submissions',
+  'feedback_messages',
+  'site_content',
+  'thoughts',
+  'events',
+  'admin_documents',
+]
+
+function textEnv(name, fallback = '') {
+  const value = process.env[name]
+  return value === undefined || value === '' ? fallback : value
+}
+
+function numberEnv(name, fallback) {
+  const value = process.env[name]
+
+  if (value === undefined || value === '') {
+    return fallback
+  }
+
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : fallback
+}
+
+function booleanEnv(name, fallback = false) {
+  const value = process.env[name]
+
+  if (value === undefined || value === '') {
+    return fallback
+  }
+
+  return value === 'true' || value === '1'
+}
+
+function sourcePgConfig() {
+  const connectionString = textEnv('SOURCE_DATABASE_URL', textEnv('DATABASE_URL', ''))
+
+  if (connectionString) {
+    return {
+      connectionString,
+      ssl: booleanEnv('SOURCE_PGSSL', booleanEnv('PGSSL', false))
+        ? { rejectUnauthorized: false }
+        : false,
+    }
+  }
+
+  return {
+    host: textEnv('SOURCE_PGHOST', textEnv('PGHOST', '127.0.0.1')),
+    port: numberEnv('SOURCE_PGPORT', numberEnv('PGPORT', 5432)),
+    database: textEnv('SOURCE_PGDATABASE', textEnv('PGDATABASE', 'ironshield_db')),
+    user: textEnv('SOURCE_PGUSER', textEnv('PGUSER', 'ironshield_user')),
+    password: textEnv('SOURCE_PGPASSWORD', textEnv('PGPASSWORD', 'change_me')),
+    ssl: booleanEnv('SOURCE_PGSSL', booleanEnv('PGSSL', false))
+      ? { rejectUnauthorized: false }
+      : false,
+  }
+}
+
+function targetMySqlConfig() {
+  return {
+    host: textEnv('MYSQL_HOST', ''),
+    port: numberEnv('MYSQL_PORT', 3306),
+    database: textEnv('MYSQL_DATABASE', ''),
+    user: textEnv('MYSQL_USER', ''),
+    password: textEnv('MYSQL_PASSWORD', ''),
+    ssl: booleanEnv('MYSQL_SSL', false) ? { rejectUnauthorized: false } : undefined,
+    multipleStatements: true,
+  }
+}
+
+function toSqlDateTime(value) {
+  if (!value) {
+    return null
+  }
+
+  const date = value instanceof Date ? value : new Date(value)
+
+  if (Number.isNaN(date.getTime())) {
+    return String(value)
+  }
+
+  return date.toISOString().slice(0, 19).replace('T', ' ')
+}
+
+function escapeSqlString(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "''")
+    .replace(/\u0000/g, '')
+}
+
+function toSqlLiteral(value) {
+  if (value === null || value === undefined) {
+    return 'NULL'
+  }
+
+  if (value instanceof Date) {
+    return `'${escapeSqlString(toSqlDateTime(value))}'`
+  }
+
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : 'NULL'
+  }
+
+  if (typeof value === 'boolean') {
+    return value ? '1' : '0'
+  }
+
+  if (typeof value === 'object') {
+    return `'${escapeSqlString(JSON.stringify(value))}'`
+  }
+
+  return `'${escapeSqlString(value)}'`
+}
+
+function normalizeRowValue(value) {
+  if (value instanceof Date) {
+    return toSqlDateTime(value)
+  }
+
+  if (Array.isArray(value) || (value && typeof value === 'object')) {
+    return JSON.stringify(value)
+  }
+
+  return value
+}
+
+async function fetchTableRows(pool, table) {
+  const result = await pool.query(
+    `SELECT * FROM ${table.name} ORDER BY ${table.orderBy} ASC`,
+  )
+
+  return result.rows
+}
+
+function buildInsertStatement(tableName, row) {
+  const columns = Object.keys(row)
+  const values = columns.map((column) => toSqlLiteral(normalizeRowValue(row[column])))
+
+  return `INSERT INTO ${tableName} (${columns.join(', ')}) VALUES (${values.join(', ')});`
+}
+
+function buildAutoIncrementStatements(tableName, rows) {
+  if (!rows.length || !rows[0].id) {
+    return ''
+  }
+
+  const maxId = rows.reduce((currentMax, row) => {
+    const id = Number(row.id || 0)
+    return id > currentMax ? id : currentMax
+  }, 0)
+
+  return `ALTER TABLE ${tableName} AUTO_INCREMENT = ${maxId + 1};`
+}
+
+function buildSqlDump(tableRowsByName) {
+  const sqlParts = [
+    '-- Generated by scripts/migratePostgresToMysql.js',
+    `-- Generated at ${new Date().toISOString()}`,
+    'SET FOREIGN_KEY_CHECKS = 0;',
+    schemaSql.trim(),
+    ...tablesInDeleteOrder.map((tableName) => `DELETE FROM ${tableName};`),
+  ]
+
+  for (const table of tablesInInsertOrder) {
+    const rows = tableRowsByName.get(table.name) || []
+
+    if (!rows.length) {
+      continue
+    }
+
+    sqlParts.push(`-- Data for ${table.name}`)
+
+    for (const row of rows) {
+      sqlParts.push(buildInsertStatement(table.name, row))
+    }
+
+    const autoIncrementSql = buildAutoIncrementStatements(table.name, rows)
+
+    if (autoIncrementSql) {
+      sqlParts.push(autoIncrementSql)
+    }
+  }
+
+  sqlParts.push('SET FOREIGN_KEY_CHECKS = 1;')
+  sqlParts.push('')
+
+  return `${sqlParts.join('\n')}\n`
+}
+
+async function writeSqlDump(outputPath, sql) {
+  const absoluteOutputPath = path.isAbsolute(outputPath)
+    ? outputPath
+    : path.join(__dirname, '..', outputPath)
+
+  await fs.mkdir(path.dirname(absoluteOutputPath), { recursive: true })
+  await fs.writeFile(absoluteOutputPath, sql, 'utf8')
+
+  return absoluteOutputPath
+}
+
+async function applySqlDump(sql) {
+  const mysqlConfig = targetMySqlConfig()
+
+  if (!mysqlConfig.host || !mysqlConfig.database || !mysqlConfig.user) {
+    throw new Error(
+      'MYSQL_HOST, MYSQL_DATABASE, and MYSQL_USER are required to apply the migration directly.',
+    )
+  }
+
+  const connection = await mysql.createConnection(mysqlConfig)
+
+  try {
+    await connection.query(sql)
+  } finally {
+    await connection.end()
+  }
+}
+
+async function main() {
+  const args = new Set(process.argv.slice(2))
+  const shouldApply = args.has('--apply')
+  const writeSqlIndex = process.argv.indexOf('--write-sql')
+  const outputPath =
+    writeSqlIndex >= 0 && process.argv[writeSqlIndex + 1]
+      ? process.argv[writeSqlIndex + 1]
+      : 'data/mysql-migration.sql'
+
+  const sourcePool = new Pool(sourcePgConfig())
+
+  try {
+    const tableRowsByName = new Map()
+
+    for (const table of tablesInInsertOrder) {
+      tableRowsByName.set(table.name, await fetchTableRows(sourcePool, table))
+    }
+
+    const sql = buildSqlDump(tableRowsByName)
+    const writtenPath = await writeSqlDump(outputPath, sql)
+
+    console.log(`MySQL migration SQL written to ${writtenPath}`)
+
+    if (shouldApply) {
+      await applySqlDump(sql)
+      console.log('MySQL migration applied successfully.')
+    }
+  } finally {
+    await sourcePool.end()
+  }
+}
+
+main().catch((error) => {
+  console.error('Failed to migrate PostgreSQL data to MySQL:', error)
+  process.exit(1)
+})
