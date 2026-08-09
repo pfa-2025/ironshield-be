@@ -24,8 +24,6 @@ const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
 const app = express()
-const dataDir = path.join(__dirname, '..', 'data')
-const adminFilePath = path.join(dataDir, 'admin.json')
 const uploadsDir = path.join(__dirname, '..', 'uploads')
 const privateDocumentsDir = path.join(__dirname, '..', 'private-documents')
 const sessionDurationMs = 1000 * 60 * 60 * 12
@@ -941,27 +939,96 @@ async function createAdminRecord(password) {
   }
 }
 
-async function ensureAdminFile() {
-  await fs.mkdir(dataDir, { recursive: true })
-
+async function readLegacyAdminFile() {
   try {
-    await fs.access(adminFilePath)
+    const legacyPath = path.join(__dirname, '..', 'data', 'admin.json')
+    const content = await fs.readFile(legacyPath, 'utf8')
+    return JSON.parse(content)
   } catch {
-    const record = await createAdminRecord(config.adminInitialPassword)
-    await fs.writeFile(adminFilePath, JSON.stringify(record, null, 2))
+    return null
+  }
+}
+
+async function ensureAdminRecord() {
+  const existingResult = await runQuery(
+    'SELECT username FROM admin_users WHERE username = $1',
+    [config.adminUsername],
+  )
+
+  if (existingResult.rows[0]) {
+    return
+  }
+
+  const legacyRecord = await readLegacyAdminFile()
+
+  const record = legacyRecord
+    ? {
+        username: config.adminUsername,
+        passwordHash: legacyRecord.passwordHash,
+        passwordSalt: legacyRecord.passwordSalt,
+        mustChangePassword: Boolean(legacyRecord.mustChangePassword),
+      }
+    : await createAdminRecord(config.adminInitialPassword)
+
+  await runQuery(
+    `
+      INSERT INTO admin_users (username, password_hash, password_salt, must_change_password)
+      VALUES ($1, $2, $3, $4)
+    `,
+    [
+      record.username,
+      record.passwordHash,
+      record.passwordSalt,
+      record.mustChangePassword ? 1 : 0,
+    ],
+  )
+
+  if (legacyRecord) {
+    console.log(`Migrated admin account "${config.adminUsername}" into the database.`)
+  } else {
     console.log(
       `Created admin account "${config.adminUsername}" with temporary password "${config.adminInitialPassword}". Change it after first login.`,
     )
   }
 }
 
+function mapAdminUserRow(row) {
+  return {
+    username: row.username,
+    passwordHash: row.password_hash,
+    passwordSalt: row.password_salt,
+    mustChangePassword: Boolean(row.must_change_password),
+    updatedAt: row.updated_at,
+  }
+}
+
 async function readAdminRecord() {
-  const content = await fs.readFile(adminFilePath, 'utf8')
-  return JSON.parse(content)
+  const result = await runQuery(
+    'SELECT * FROM admin_users WHERE username = $1',
+    [config.adminUsername],
+  )
+
+  if (!result.rows[0]) {
+    throw new Error('Admin account not found')
+  }
+
+  return mapAdminUserRow(result.rows[0])
 }
 
 async function writeAdminRecord(record) {
-  await fs.writeFile(adminFilePath, JSON.stringify(record, null, 2))
+  await runQuery(
+    `
+      UPDATE admin_users
+      SET password_hash = $1, password_salt = $2, must_change_password = $3
+      WHERE username = $4
+    `,
+    [
+      record.passwordHash,
+      record.passwordSalt,
+      record.mustChangePassword ? 1 : 0,
+      record.username,
+    ],
+  )
 }
 
 async function verifyPassword(password, record) {
@@ -1244,6 +1311,8 @@ async function ensureDatabase() {
       [siteContentKey, JSON.stringify(defaultSiteContent)],
     )
   }
+
+  await ensureAdminRecord()
 }
 
 async function bootstrapDatabase() {
@@ -2909,7 +2978,6 @@ app.use((error, _request, response, _next) => {
 
 async function initializeLocalStorage() {
   try {
-    await ensureAdminFile()
     await fs.mkdir(uploadsDir, { recursive: true })
     await fs.mkdir(privateDocumentsDir, { recursive: true })
   } catch (error) {
