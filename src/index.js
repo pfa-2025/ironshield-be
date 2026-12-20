@@ -25,7 +25,6 @@ const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 
 const app = express()
-const uploadsDir = path.join(__dirname, '..', 'uploads')
 const privateDocumentsDir = path.join(__dirname, '..', 'private-documents')
 const sessionDurationMs = 1000 * 60 * 60 * 12
 let databaseReady = false
@@ -95,8 +94,8 @@ const corsOptions = {
 }
 
 app.use(cors(corsOptions))
-app.use('/uploads', express.static(uploadsDir))
 app.get('/uploads/:filename', (request, response) => {
+  // Legacy /uploads/<file> links now resolve to the file in Cloudflare R2.
   if (!r2Client || !config.r2.publicBaseUrl) {
     response.status(404).end()
     return
@@ -180,23 +179,20 @@ function buildPrivateDocumentFilename(originalname = '') {
 async function persistUploadedFile(file) {
   const filename = buildUploadFilename(file.originalname, file.mimetype || '')
 
-  if (r2Client) {
-    await r2Client.send(
-      new PutObjectCommand({
-        Bucket: config.r2.bucketName,
-        Key: filename,
-        Body: file.buffer,
-        ContentType: file.mimetype || 'application/octet-stream',
-      }),
-    )
-
-    return getAssetUrl(filename)
+  if (!r2Client || !config.r2.publicBaseUrl) {
+    throw new Error('Cloudflare R2 is not configured; set the R2_* environment variables')
   }
 
-  await fs.mkdir(uploadsDir, { recursive: true })
-  await fs.writeFile(path.join(uploadsDir, filename), file.buffer)
+  await r2Client.send(
+    new PutObjectCommand({
+      Bucket: config.r2.bucketName,
+      Key: filename,
+      Body: file.buffer,
+      ContentType: file.mimetype || 'application/octet-stream',
+    }),
+  )
 
-  return `/uploads/${filename}`
+  return getAssetUrl(filename)
 }
 
 async function persistUploadedImage(file) {
@@ -2954,7 +2950,6 @@ app.use((error, _request, response, _next) => {
 
 async function initializeLocalStorage() {
   try {
-    await fs.mkdir(uploadsDir, { recursive: true })
     await fs.mkdir(privateDocumentsDir, { recursive: true })
   } catch (error) {
     console.error('Local storage initialization failed:', error.message)
