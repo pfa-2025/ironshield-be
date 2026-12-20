@@ -7,7 +7,7 @@
     "dev": "node src/index.js",
     "start": "node src/index.js",
     "migrate:data:mysql": "node scripts/migratePostgresToMysql.js --write-sql data/mysql-migration.sql",
-    "sync:uploads": "node scripts/syncUploadsToS3.js"
+    "sync:uploads": "node scripts/syncUploadsToR2.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1075.0",

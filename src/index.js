@@ -2,7 +2,8 @@ import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { PutObjectCommand } from '@aws-sdk/client-s3'
+import { createR2Client, getAssetUrl } from './storage.js'
 import cors from 'cors'
 import express from 'express'
 import mysql from 'mysql2/promise'
@@ -30,20 +31,7 @@ const sessionDurationMs = 1000 * 60 * 60 * 12
 let databaseReady = false
 let databaseErrorMessage = ''
 
-const s3Client =
-  config.s3.bucketName && config.s3.region
-    ? new S3Client({
-        region: config.s3.region,
-        ...(config.s3.accessKeyId && config.s3.secretAccessKey
-          ? {
-              credentials: {
-                accessKeyId: config.s3.accessKeyId,
-                secretAccessKey: config.s3.secretAccessKey,
-              },
-            }
-          : {}),
-      })
-    : null
+const r2Client = createR2Client()
 
 const pool = config.database.connectionString
   ? mysql.createPool(config.database.connectionString)
@@ -109,12 +97,12 @@ const corsOptions = {
 app.use(cors(corsOptions))
 app.use('/uploads', express.static(uploadsDir))
 app.get('/uploads/:filename', (request, response) => {
-  if (!config.s3.bucketName || !config.s3.region) {
+  if (!r2Client || !config.r2.publicBaseUrl) {
     response.status(404).end()
     return
   }
 
-  response.redirect(302, getS3AssetUrl(request.params.filename))
+  response.redirect(302, getAssetUrl(request.params.filename))
 })
 app.use(express.json({ limit: '1mb' }))
 
@@ -189,32 +177,20 @@ function buildPrivateDocumentFilename(originalname = '') {
   return `${Date.now()}-${crypto.randomUUID()}${safeExtension || '.bin'}`
 }
 
-function getS3PublicBaseUrl() {
-  if (config.s3.publicBaseUrl) {
-    return config.s3.publicBaseUrl
-  }
-
-  return `https://${config.s3.bucketName}.s3.${config.s3.region}.amazonaws.com`
-}
-
-function getS3AssetUrl(filename) {
-  return `${getS3PublicBaseUrl()}/${encodeURIComponent(filename)}`
-}
-
 async function persistUploadedFile(file) {
   const filename = buildUploadFilename(file.originalname, file.mimetype || '')
 
-  if (s3Client) {
-    await s3Client.send(
+  if (r2Client) {
+    await r2Client.send(
       new PutObjectCommand({
-        Bucket: config.s3.bucketName,
+        Bucket: config.r2.bucketName,
         Key: filename,
         Body: file.buffer,
         ContentType: file.mimetype || 'application/octet-stream',
       }),
     )
 
-    return getS3AssetUrl(filename)
+    return getAssetUrl(filename)
   }
 
   await fs.mkdir(uploadsDir, { recursive: true })

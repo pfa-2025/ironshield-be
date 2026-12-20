@@ -99,11 +99,11 @@ export const config = {
     from: textEnv('SMTP_FROM', 'IronShield Financial <noreply@example.com>'),
     replyTo: textEnv('SMTP_REPLY_TO', ''),
   },
-  s3: {
-    accessKeyId: textEnv('AWS_ACCESS_KEY_ID', ''),
-    secretAccessKey: textEnv('AWS_SECRET_ACCESS_KEY', ''),
-    region: textEnv('AWS_REGION', ''),
-    bucketName: textEnv('S3_BUCKET_NAME', ''),
-    publicBaseUrl: normalizeOrigin(textEnv('S3_PUBLIC_BASE_URL', '')),
+  r2: {
+    accountId: textEnv('R2_ACCOUNT_ID', ''),
+    accessKeyId: textEnv('R2_ACCESS_KEY_ID', ''),
+    secretAccessKey: textEnv('R2_SECRET_ACCESS_KEY', ''),
+    bucketName: textEnv('R2_BUCKET_NAME', ''),
+    publicBaseUrl: normalizeOrigin(textEnv('R2_PUBLIC_BASE_URL', '')),
   },
 }
